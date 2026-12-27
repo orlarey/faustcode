@@ -41,4 +41,3 @@ export declare class LibraryUndoScope {
     /** Pop the most recent op from future (caller re-applies forward). */
     popRedo(): LibraryOp | null;
 }
-//# sourceMappingURL=orbit-library-undo.d.ts.map

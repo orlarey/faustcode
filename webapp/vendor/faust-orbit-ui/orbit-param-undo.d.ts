@@ -26,4 +26,3 @@ export declare class ParamUndoScope {
     popUndo(): ParamOp | null;
     popRedo(): ParamOp | null;
 }
-//# sourceMappingURL=orbit-param-undo.d.ts.map

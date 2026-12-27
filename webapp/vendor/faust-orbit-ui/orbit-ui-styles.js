@@ -3,38 +3,33 @@
 // inlined so the OrbitUI wrapper can inject it inside its shadow root
 // without depending on the host loading a stylesheet link.
 export const ORBIT_UI_STYLES = `/* ============================================================
-   Public theming surface — CSS custom properties exposed to hosts.
-   Hosts override these on the shadow-host element (the \`<div>\` they
-   pass to \`new OrbitUI(container, …)\`). Custom properties pierce the
-   shadow boundary, so a host's \`.my-orbit { --orbit-pill-bg: … }\`
-   reaches every styled element inside the shadow.
+   The front panel of a hardware module, as faust-modular-ui: a light
+   panel with its screws, dark keys, displays with amber digits, and the
+   orbit printed on a plate, its controls as caps that can be moved
+   (orbit-look.ts draws them).
+
+   Public theming surface: hosts override these custom properties on the
+   shadow-host element (the \`<div>\` they pass to \`new OrbitUI(…)\`). They
+   pierce the shadow boundary.
    ============================================================ */
 /* The shadow host needs an explicit display + size so the chain of
-   \`height: 100%\` rules below resolves against a definite box, instead
-   of collapsing the orbit to a content-sized strip. Hosts can still
-   override on the outside (e.g. \`position: absolute\`, fixed pixel
-   sizes) — \`:host\` has the lowest specificity in the cascade. */
+   \`height: 100%\` rules below resolves against a definite box. Hosts can
+   still override on the outside: \`:host\` has the lowest specificity. */
 :host {
   display: block;
   width: 100%;
   height: 100%;
 
-  /* Backgrounds */
-  --orbit-bg: #0d1016;            /* canvas / main body */
-  --orbit-toolbar-bg: #141b25;    /* top toolbar + bottom detail panel */
-  --orbit-toolbar-line: #263242;  /* divider lines, slider track */
-
-  /* Pills (Center / Random / Zoom / Library / Trash / preset value box) */
-  --orbit-pill-bg: #1a2230;
-  --orbit-pill-border: #3a4a5f;
-  --orbit-pill-hover-bg: #25324a;
-
-  /* Foreground / accent */
-  --orbit-fg: #d7dde7;            /* pill text, slider thumb, value labels */
-  --orbit-fg-muted: #b9ccdf;
-  --orbit-accent-bg: #2b4d6e;     /* active / pressed pill */
-  --orbit-accent-fg: #eaf2fb;
-  --orbit-accent-border: #4a7298;
+  --orbit-panel: #e9e9e7;         /* the panel */
+  --orbit-plate: #dddddb;         /* the plate of the orbit, and of the presets */
+  --orbit-ink: #222328;           /* the printed texts and marks */
+  --orbit-quiet: #4c4e56;
+  --orbit-screen: #121214;        /* the displays, their edge, their digits */
+  --orbit-screen-edge: #3a3a3e;
+  --orbit-light: #ffcd28;
+  --orbit-focus: #0076be;
+  /* the screws of the four corners: \`none\` when the host has its own */
+  --orbit-screws: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='13' viewBox='0 0 12 13'%3E%3Ccircle cx='6' cy='6.8' r='5.6' fill='%23000' fill-opacity='.27'/%3E%3Ccircle cx='6' cy='6' r='5.2' fill='%2396989d'/%3E%3Ccircle cx='6' cy='6' r='4.5' fill='%23dadcdf'/%3E%3Cpath d='M3.1 6h5.8M6 3.1v5.8' transform='rotate(20 6 6)' stroke='%234e4f54' stroke-width='1.7'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='13' viewBox='0 0 12 13'%3E%3Ccircle cx='6' cy='6.8' r='5.6' fill='%23000' fill-opacity='.27'/%3E%3Ccircle cx='6' cy='6' r='5.2' fill='%2396989d'/%3E%3Ccircle cx='6' cy='6' r='4.5' fill='%23dadcdf'/%3E%3Cpath d='M3.1 6h5.8M6 3.1v5.8' transform='rotate(65 6 6)' stroke='%234e4f54' stroke-width='1.7'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='13' viewBox='0 0 12 13'%3E%3Ccircle cx='6' cy='6.8' r='5.6' fill='%23000' fill-opacity='.27'/%3E%3Ccircle cx='6' cy='6' r='5.2' fill='%2396989d'/%3E%3Ccircle cx='6' cy='6' r='4.5' fill='%23dadcdf'/%3E%3Cpath d='M3.1 6h5.8M6 3.1v5.8' transform='rotate(-10 6 6)' stroke='%234e4f54' stroke-width='1.7'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='13' viewBox='0 0 12 13'%3E%3Ccircle cx='6' cy='6.8' r='5.6' fill='%23000' fill-opacity='.27'/%3E%3Ccircle cx='6' cy='6' r='5.2' fill='%2396989d'/%3E%3Ccircle cx='6' cy='6' r='4.5' fill='%23dadcdf'/%3E%3Cpath d='M3.1 6h5.8M6 3.1v5.8' transform='rotate(40 6 6)' stroke='%234e4f54' stroke-width='1.7'/%3E%3C/svg%3E");
 }
 
 /* Inner shadow-host div: fills the host, so the .orbit-wrap grid below
@@ -70,11 +65,16 @@ export const ORBIT_UI_STYLES = `/* =============================================
   display: grid;
   grid-template-rows: auto 1fr auto;
   height: 100%;
-  background: var(--orbit-bg);
-  /* Positioning context for the calque's portamento bar (which is
-     appended here so FaustOrbitUI's innerHTML reset on .orbit-detail
-     doesn't wipe it) AND container-query host so the bar's responsive
-     layout can match \`@container orbit-detail (max-width: …)\`. */
+  box-sizing: border-box;
+  background-color: var(--orbit-panel);
+  background-image: var(--orbit-screws);
+  background-repeat: no-repeat;
+  background-position: left 12px top 2px, right 12px top 2px, left 12px bottom 1px, right 12px bottom 1px;
+  color: var(--orbit-ink);
+  font: 700 11px/17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  /* Positioning context for the calque's portamento bar (appended here so
+     FaustOrbitUI's innerHTML reset on .orbit-detail doesn't wipe it) AND
+     container-query host for its responsive layout. */
   position: relative;
   container-type: inline-size;
   container-name: orbit-detail;
@@ -84,95 +84,130 @@ export const ORBIT_UI_STYLES = `/* =============================================
   position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--orbit-toolbar-line);
-  background: var(--orbit-toolbar-bg);
-  /* Container query host so the toolbar can collapse to icon-only at
+  gap: 12px;
+  height: 46px;
+  box-sizing: border-box;
+  padding: 6px 32px 2px;
+  /* Container query host so the toolbar can collapse to its keys at
      narrow widths regardless of viewport size. */
   container-type: inline-size;
   container-name: orbit-header;
-}
-
-/* Push the zoom group to the right edge so the toolbar reads as
-   \`[host-injected presets actions] [center / random] ... [zoom]\`. */
-.orbit-zoom-wrap {
-  margin-left: auto;
 }
 
 .orbit-middle-actions,
 .orbit-zoom-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
+}
+
+/* Push the zoom group to the right edge. */
+.orbit-zoom-wrap {
+  margin-left: auto;
 }
 
 .orbit-random-group,
 .orbit-zoom-group {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   position: relative;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 999px;
-  overflow: hidden;
 }
 
-.orbit-zoom-label {
-  padding: 4px 8px;
-  font-size: 0.6rem;
-  color: var(--orbit-fg);
-}
-
+/* The keys of the panel, their glyph printed on them, lit when they are on. */
 .orbit-center-btn,
 .orbit-random-btn,
-.orbit-random-mix,
-.orbit-zoom {
-  border: 1px solid var(--orbit-pill-border);
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
-}
-
-.orbit-center-btn,
-.orbit-random-btn {
-  border-radius: 999px;
-  padding: 4px 10px;
-}
-
-.orbit-random-mix,
-.orbit-zoom {
+.orbit-library-btn,
+.orbit-trash-btn,
+.orbit-presets-icon,
+.orbit-ui-overlay-loop-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
   border: 0;
-  border-left: 1px solid var(--orbit-pill-border);
-  padding: 4px 8px;
+  border-radius: 6px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='k' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23707176'/%3E%3Cstop offset='1' stop-color='%2346474c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2.2' y='5' width='27.6' height='27' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='2.8' y='5' width='26.4' height='26' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='3.4' y='5' width='25.2' height='25' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='4' y='4' width='24' height='24' rx='5' fill='%23787a7f'/%3E%3Crect x='5.2' y='5.2' width='21.6' height='21.6' rx='4' fill='%231a1a1d'/%3E%3Crect x='7.2' y='7.2' width='17.6' height='17.6' rx='2.6' fill='url(%23k)'/%3E%3Crect x='8.2' y='8.2' width='15.6' height='2' rx='1' fill='%23fff' fill-opacity='0.14'/%3E%3C/svg%3E") center / 32px 32px no-repeat;
+  color: #e9e9e7;
+  cursor: pointer;
 }
 
-.orbit-random-btn {
-  border: 0;
-  padding: 4px 10px;
+.orbit-center-btn:hover,
+.orbit-random-btn:hover,
+.orbit-library-btn:hover,
+.orbit-trash-btn:hover,
+.orbit-ui-overlay-loop-btn:hover:not(:disabled),
+.orbit-presets-group:hover .orbit-presets-icon {
+  color: var(--orbit-light);
 }
 
-/* Material Symbols icons inline inside the orbit toolbar buttons / label.
-   Sized slightly larger than the surrounding 0.6rem text so the glyph
-   shape stays readable. The font itself must be loaded by the host page
-   (e.g. Google Fonts: Material Symbols Outlined). */
+.orbit-center-btn:active,
+.orbit-random-btn:active,
+.orbit-trash-btn:active,
+.orbit-library-btn[aria-pressed='true'],
+.orbit-ui-overlay-loop-btn[aria-pressed='true'] {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='k' cx='16' cy='16' r='13' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%23ff8d7f'/%3E%3Cstop offset='1' stop-color='%23ff4632'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='2.2' y='5' width='27.6' height='27' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='2.8' y='5' width='26.4' height='26' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='3.4' y='5' width='25.2' height='25' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='0' y='0' width='32' height='32' rx='9' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='1' y='1' width='30' height='30' rx='8' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='2' y='2' width='28' height='28' rx='7' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='3' y='3' width='26' height='26' rx='6' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='4' y='4' width='24' height='24' rx='5' fill='%23787a7f'/%3E%3Crect x='5.2' y='5.2' width='21.6' height='21.6' rx='4' fill='%231a1a1d'/%3E%3Crect x='7.2' y='7.2' width='17.6' height='17.6' rx='2.6' fill='url(%23k)'/%3E%3Crect x='8.2' y='8.2' width='15.6' height='2' rx='1' fill='%23fff' fill-opacity='0.35'/%3E%3C/svg%3E");
+  color: #3b2f09;
+}
+
+/* Material Symbols glyphs. The font itself must be loaded by the host page
+   (e.g. Google Fonts: Material Symbols Outlined). Compound selectors: they
+   beat the \`.material-symbols-outlined { font-size: 24px }\` of the CDN. */
 .orbit-center-btn .material-symbols-outlined,
 .orbit-random-btn .material-symbols-outlined,
+.orbit-library-btn .material-symbols-outlined,
+.orbit-trash-btn .material-symbols-outlined,
+.orbit-presets-icon.material-symbols-outlined,
+.orbit-ui-overlay-loop-btn.material-symbols-outlined,
 .orbit-zoom-label.material-symbols-outlined {
-  font-size: 13px;
+  font-size: 16px;
   line-height: 1;
-  vertical-align: middle;
   font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
 }
 
-/* Narrow toolbar tier: collapse Random and Zoom to icon-only. The
-   selects stay in DOM (so showPicker() can still target them) but lose
-   their visible track and pointer hits. The icons are wrapped in a
-   click+long-press handler at the OrbitUI level: short tap = action,
-   long press = native picker. The group's pill border stays so the
-   icon still reads as a pill control, consistent with the other
-   toolbar items. */
+.orbit-zoom-label.material-symbols-outlined {
+  font-size: 18px;
+  color: var(--orbit-ink);
+  user-select: none;
+}
+
+/* The displays: digits lit on a dark glass. */
+.orbit-random-mix,
+.orbit-zoom,
+.orbit-presets-display,
+.orbit-detail-value,
+.orbit-detail-select {
+  box-sizing: border-box;
+  height: 26px;
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--orbit-screen-edge);
+  border-radius: 4px;
+  background: var(--orbit-screen);
+  color: var(--orbit-light);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.orbit-random-mix,
+.orbit-zoom,
+.orbit-detail-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 22px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M2 2h8L6 6.2z' fill='%23ffb028'/%3E%3C/svg%3E") right 6px center no-repeat var(--orbit-screen);
+  cursor: pointer;
+}
+
+/* Narrow toolbar tier: Random and Zoom are their key alone. The selects
+   stay in DOM (so showPicker() can still target them) but lose their
+   visible track and pointer hits. A click+long-press handler at the
+   OrbitUI level: short tap = action, long press = native picker. */
 @container orbit-header (max-width: 480px) {
   .orbit-random-mix,
   .orbit-zoom {
@@ -186,15 +221,32 @@ export const ORBIT_UI_STYLES = `/* =============================================
     opacity: 0;
     pointer-events: none;
   }
-  .orbit-random-btn,
-  .orbit-zoom-label {
+  .orbit-middle-actions,
+  .orbit-zoom-wrap {
+    gap: 4px;
+  }
+  .orbit-zoom-label.material-symbols-outlined {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    font-size: 16px;
+    color: #e9e9e7;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='k' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23707176'/%3E%3Cstop offset='1' stop-color='%2346474c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2.2' y='5' width='27.6' height='27' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='2.8' y='5' width='26.4' height='26' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='3.4' y='5' width='25.2' height='25' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='4' y='4' width='24' height='24' rx='5' fill='%23787a7f'/%3E%3Crect x='5.2' y='5.2' width='21.6' height='21.6' rx='4' fill='%231a1a1d'/%3E%3Crect x='7.2' y='7.2' width='17.6' height='17.6' rx='2.6' fill='url(%23k)'/%3E%3Crect x='8.2' y='8.2' width='15.6' height='2' rx='1' fill='%23fff' fill-opacity='0.14'/%3E%3C/svg%3E") center / 32px 32px no-repeat;
     cursor: pointer;
   }
 }
 
+/* The plate, sunk in the panel as the slot of a slider: the shadow of its
+   upper edge, the light on its lower one. */
 .orbit-body {
   position: relative;
   min-height: 0;
+  margin: 0 18px;
+  border-radius: 6px;
+  background: var(--orbit-plate);
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.36), inset 0 0 1px rgba(0, 0, 0, 0.3), 0 1px 0 rgba(255, 255, 255, 0.9);
   overflow: hidden;
 }
 
@@ -208,29 +260,21 @@ export const ORBIT_UI_STYLES = `/* =============================================
 
 .orbit-detail {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: minmax(70px, auto) 1fr;
   align-items: center;
-  gap: 10px;
-  height: 48px;
-  padding: 0 12px;
-  border-top: 1px solid var(--orbit-toolbar-line);
-  background: var(--orbit-toolbar-bg);
+  gap: 16px;
+  height: 58px;
+  box-sizing: border-box;
+  padding: 0 32px 4px;
   overflow: hidden;
-  /* Container query host — the calque's portamento bar adapts its
-     layout to the detail bar's actual width (regardless of viewport).
-     The bar itself is now a sibling of .orbit-detail (under .orbit-wrap),
-     so the container-name has to live on .orbit-wrap as well. We keep
-     it here too in case future rules want to query the detail row's
-     own width. */
   container-type: inline-size;
   container-name: orbit-detail;
 }
 
-
 .orbit-detail-empty {
   grid-column: 1 / -1;
-  font-size: 12px;
-  color: #556575;
+  font-weight: 400;
+  color: var(--orbit-quiet);
   text-align: center;
   user-select: none;
 }
@@ -238,91 +282,124 @@ export const ORBIT_UI_STYLES = `/* =============================================
 .orbit-detail-label {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
+  padding-left: 3px;
   white-space: nowrap;
-  overflow: hidden;
 }
 
+/* the lens of the cap */
 .orbit-detail-color {
   flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  box-shadow: 0 0 0 2.5px #1a1a1d;
 }
 
 .orbit-detail-name {
   font-size: 12px;
-  font-weight: 600;
-  color: #b9ccdf;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .orbit-detail-slider-wrap {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: 1fr auto;
   align-items: center;
-  gap: 8px;
+  gap: 14px;
+  min-width: 0;
 }
 
 .orbit-detail-value {
-  width: 72px;
-  padding: 3px 6px;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 4px;
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font-size: 12px;
-  font-family: inherit;
-  text-align: right;
+  width: 86px;
+  text-align: center;
   outline: none;
 }
 
-.orbit-detail-value:focus {
-  border-color: #5a8abf;
+/* A slider as those of the panel: a slot, eleven graduations on each side,
+   and a cap, the thumb of the range input over them. */
+.orbit-fader {
+  position: relative;
+  display: block;
+  flex: 1;
+  min-width: 60px;
+  height: 38px;
 }
 
-.orbit-detail-range {
+.orbit-fader::before,
+.orbit-fader::after {
+  content: '';
+  position: absolute;
+}
+
+.orbit-fader::before {
+  left: 0;
+  right: 0;
+  top: 13px;
+  height: 12px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.09);
+  box-shadow: inset 0 1px 1.5px rgba(0, 0, 0, 0.34), 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.orbit-fader::after {
+  left: 14px;
+  right: 14px;
+  top: 17.5px;
+  height: 3px;
+  border-radius: 1.5px;
+  background: #4a4b50;
+}
+
+.orbit-fader > i {
+  position: absolute;
+  left: 16.5px;
+  right: 16.5px;
+  top: 3px;
+  height: 32px;
+  opacity: 0.6;
+  --minor: linear-gradient(90deg, var(--orbit-ink) 1px, transparent 1px);
+  background:
+    var(--minor) 0 2px / calc((100% - 1px) / 10) 3px repeat-x,
+    var(--minor) 0 27px / calc((100% - 1px) / 10) 3px repeat-x,
+    var(--minor) 0 0 / calc((100% - 1px) / 2) 5px repeat-x,
+    var(--minor) 0 100% / calc((100% - 1px) / 2) 5px repeat-x;
+}
+
+.orbit-fader input[type='range'] {
   -webkit-appearance: none;
   appearance: none;
-  width: 100%;
-  height: 4px;
-  /* Padding / border explicit to 0 so a host's generic
-     \`input { padding: …; border: … }\` rule cannot bleed through and
-     turn the 4px-tall track into a thick rectangular box. */
+  position: absolute;
+  z-index: 1;
+  left: 2px;
+  top: 0;
+  width: calc(100% - 4px);
+  height: 38px;
+  margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 2px;
-  background: var(--orbit-toolbar-line);
+  background: none;
   outline: none;
   cursor: pointer;
 }
 
-.orbit-detail-range::-webkit-slider-thumb {
+.orbit-fader input[type='range']::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--orbit-fg);
-  border: 2px solid var(--orbit-bg);
-  cursor: pointer;
+  width: 30px;
+  height: 30px;
+  margin-top: 6px;
+  border: 0;
+  border-radius: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30' viewBox='0 0 30 30'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23606166'/%3E%3Cstop offset='.5' stop-color='%233e3f43'/%3E%3Cstop offset='1' stop-color='%232c2c30'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='translate(2 1)'%3E%3Crect x='-.7' y='2.3' width='27.4' height='23.4' rx='4' fill='%23000' fill-opacity='.18'/%3E%3Crect y='1.7' width='26' height='22' rx='3.5' fill='%23000' fill-opacity='.24'/%3E%3Crect width='26' height='22' rx='3.5' fill='%23141416'/%3E%3Crect x='1' y='1' width='24' height='20' rx='2.7' fill='url(%23g)'/%3E%3Cpath d='M4.5 4v14M7.5 4v14M18.5 4v14M21.5 4v14' stroke='%23101012' stroke-opacity='.67'/%3E%3Cpath d='M13 3v16' stroke='%23fff' stroke-width='2.8'/%3E%3C/g%3E%3C/svg%3E") no-repeat;
 }
 
-.orbit-detail-range::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--orbit-fg);
-  border: 2px solid var(--orbit-bg);
-  cursor: pointer;
-}
-
-.orbit-detail-bound {
-  font-size: 11px;
-  color: #556575;
-  white-space: nowrap;
-  user-select: none;
+.orbit-fader input[type='range']::-moz-range-thumb {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30' viewBox='0 0 30 30'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23606166'/%3E%3Cstop offset='.5' stop-color='%233e3f43'/%3E%3Cstop offset='1' stop-color='%232c2c30'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='translate(2 1)'%3E%3Crect x='-.7' y='2.3' width='27.4' height='23.4' rx='4' fill='%23000' fill-opacity='.18'/%3E%3Crect y='1.7' width='26' height='22' rx='3.5' fill='%23000' fill-opacity='.24'/%3E%3Crect width='26' height='22' rx='3.5' fill='%23141416'/%3E%3Crect x='1' y='1' width='24' height='20' rx='2.7' fill='url(%23g)'/%3E%3Cpath d='M4.5 4v14M7.5 4v14M18.5 4v14M21.5 4v14' stroke='%23101012' stroke-opacity='.67'/%3E%3Cpath d='M13 3v16' stroke='%23fff' stroke-width='2.8'/%3E%3C/g%3E%3C/svg%3E") 0 3px no-repeat;
 }
 
 .orbit-detail:has(.orbit-detail-button-wrap) .orbit-detail-label {
@@ -340,100 +417,90 @@ export const ORBIT_UI_STYLES = `/* =============================================
 }
 
 .orbit-detail-btn {
-  padding: 5px 16px;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 4px;
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font-size: 12px;
-  font-family: inherit;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none center no-repeat;
+  color: var(--orbit-ink);
+  font: inherit;
   cursor: pointer;
   user-select: none;
 }
 
-.orbit-detail-btn:active,
-.orbit-detail-btn.orbit-detail-btn--active {
-  background: #2a3a50;
-  border-color: #5a8abf;
+/* a button, a check box, and the choices of a radio */
+.orbit-detail-trigger {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 36 36'%3E%3Cdefs%3E%3CradialGradient id='s' cx='18' cy='19.96' r='15.96' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='.75' stop-opacity='.39'/%3E%3Cstop offset='1' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='l' cx='18' cy='13.8' r='18.2' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%23fafafa'/%3E%3Cstop offset='1' stop-color='%23bcbdc1'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='18' cy='19.96' r='15.96' fill='url(%23s)'/%3E%3Ccircle cx='18' cy='18' r='14' fill='%23787a7f'/%3E%3Ccircle cx='18' cy='18' r='12.7' fill='%231a1a1d'/%3E%3Ccircle cx='18' cy='18' r='10.08' fill='url(%23l)'/%3E%3C/svg%3E");
 }
 
-.orbit-detail-checkbox {
-  width: 16px;
-  height: 16px;
-  accent-color: #5a8abf;
-  cursor: pointer;
+.orbit-detail-trigger.orbit-detail-btn--active,
+.orbit-detail-trigger:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 36 36'%3E%3Cdefs%3E%3CradialGradient id='h' cx='18' cy='18' r='17.92' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='.75' stop-color='%23ffcd28' stop-opacity='.75'/%3E%3Cstop offset='1' stop-color='%23ffcd28' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='s' cx='18' cy='19.96' r='15.96' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='.75' stop-opacity='.39'/%3E%3Cstop offset='1' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='l' cx='18' cy='13.8' r='18.2' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%23ffe06a'/%3E%3Cstop offset='1' stop-color='%23ffcd28'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='18' cy='19.96' r='15.96' fill='url(%23s)'/%3E%3Ccircle cx='18' cy='18' r='14' fill='%23787a7f'/%3E%3Ccircle cx='18' cy='18' r='12.7' fill='%231a1a1d'/%3E%3Ccircle cx='18' cy='18' r='17.92' fill='url(%23h)'/%3E%3Ccircle cx='18' cy='18' r='10.08' fill='url(%23l)'/%3E%3C/svg%3E");
 }
 
-.orbit-detail-select {
-  padding: 5px 10px;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 4px;
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-  outline: none;
+.orbit-detail-key {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='k' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23707176'/%3E%3Cstop offset='1' stop-color='%2346474c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2.2' y='5' width='27.6' height='27' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='2.8' y='5' width='26.4' height='26' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='3.4' y='5' width='25.2' height='25' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='4' y='4' width='24' height='24' rx='5' fill='%23787a7f'/%3E%3Crect x='5.2' y='5.2' width='21.6' height='21.6' rx='4' fill='%231a1a1d'/%3E%3Crect x='7.2' y='7.2' width='17.6' height='17.6' rx='2.6' fill='url(%23k)'/%3E%3Crect x='8.2' y='8.2' width='15.6' height='2' rx='1' fill='%23fff' fill-opacity='0.14'/%3E%3C/svg%3E");
 }
 
-.orbit-detail-select:focus {
-  border-color: #5a8abf;
+.orbit-detail-key.orbit-detail-btn--active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='k' cx='16' cy='16' r='13' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%23ff8d7f'/%3E%3Cstop offset='1' stop-color='%23ff4632'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='2.2' y='5' width='27.6' height='27' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='2.8' y='5' width='26.4' height='26' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='3.4' y='5' width='25.2' height='25' rx='5' fill='%23000' fill-opacity='.1'/%3E%3Crect x='0' y='0' width='32' height='32' rx='9' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='1' y='1' width='30' height='30' rx='8' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='2' y='2' width='28' height='28' rx='7' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='3' y='3' width='26' height='26' rx='6' fill='%23ff4632' fill-opacity='.16'/%3E%3Crect x='4' y='4' width='24' height='24' rx='5' fill='%23787a7f'/%3E%3Crect x='5.2' y='5.2' width='21.6' height='21.6' rx='4' fill='%231a1a1d'/%3E%3Crect x='7.2' y='7.2' width='17.6' height='17.6' rx='2.6' fill='url(%23k)'/%3E%3Crect x='8.2' y='8.2' width='15.6' height='2' rx='1' fill='%23fff' fill-opacity='0.35'/%3E%3C/svg%3E");
 }
 
-/* Library toggle button injected into the orbit-ui header. Icon-only,
-   styled to blend with .orbit-center-btn / .orbit-random-btn. Pinned
-   to the geometric centre of .orbit-header so it stays put regardless
-   of the side groups' widths. */
-.orbit-library-btn {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 999px;
-  padding: 4px 10px;
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
+.orbit-detail-btn--pressed {
+  filter: brightness(1.25);
 }
 
-.orbit-library-btn .material-symbols-outlined {
-  font-size: 13px;
-  line-height: 1;
-  vertical-align: middle;
-  font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
+.orbit-detail-radio {
+  height: 22px;
+  padding: 0 8px 0 24px;
+  font-weight: 400;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23787a7f'/%3E%3Ccircle cx='8' cy='8' r='6.4' fill='%231a1a1d'/%3E%3Ccircle cx='8' cy='8' r='4.8' fill='%230c0c0d'/%3E%3Ccircle cx='8' cy='8' r='3.6' fill='%233b2f09'/%3E%3Ccircle cx='6.9' cy='6.7' r='1' fill='%23fff' fill-opacity='.43'/%3E%3C/svg%3E");
+  background-position: 3px center;
 }
 
-/* Re-assert the centering transform on every state of the button so a
-   host's generic \`button:hover { transform: ... }\` (e.g. webdaw's
-   "lift on hover" effect) cannot win the cascade and yank the button
-   off-centre. The transform here is identical to the base rule. */
+.orbit-detail-radio.orbit-detail-btn--active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cdefs%3E%3CradialGradient id='h' cx='8' cy='8' r='7.6' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='.3' stop-color='%23ffcd28' stop-opacity='.55'/%3E%3Cstop offset='1' stop-color='%23ffcd28' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23787a7f'/%3E%3Ccircle cx='8' cy='8' r='6.4' fill='%231a1a1d'/%3E%3Ccircle cx='8' cy='8' r='6.4' fill='url(%23h)'/%3E%3Ccircle cx='8' cy='8' r='4.8' fill='%230c0c0d'/%3E%3Ccircle cx='8' cy='8' r='3.6' fill='%23ffcd28'/%3E%3Ccircle cx='6.9' cy='6.7' r='1' fill='%23fff' fill-opacity='.43'/%3E%3C/svg%3E");
+}
+
+:is(button, select, .orbit-detail-value):focus-visible,
+.orbit-fader:has(input:focus-visible) {
+  outline: 2px solid var(--orbit-focus);
+  outline-offset: 1px;
+  border-radius: 5px;
+}
+
+@container orbit-detail (max-width: 420px) {
+  .orbit-detail-value { width: 70px; padding: 2px 4px; }
+}
+
+/* Library toggle key injected into the orbit-ui header. Pinned to the
+   geometric centre of .orbit-header so it stays put regardless of the side
+   groups' widths. The transform is re-asserted on every state so a host's
+   generic \`button:hover { transform: … }\` cannot yank it off-centre. */
+.orbit-library-btn,
 .orbit-library-btn:hover,
 .orbit-library-btn:focus,
 .orbit-library-btn:active,
 .orbit-library-btn[aria-pressed='true'] {
+  position: absolute;
+  left: 50%;
+  top: calc(50% + 2px);
   transform: translate(-50%, -50%);
-}
-
-.orbit-library-btn:hover {
-  background: var(--orbit-pill-hover-bg);
-}
-
-.orbit-library-btn[aria-pressed='true'] {
-  background: var(--orbit-accent-bg);
-  color: var(--orbit-accent-fg);
-  border-color: var(--orbit-accent-border);
 }
 
 /* Niveau-1 calque overlay rendered above the FaustOrbitUI canvas. */
 .orbit-ui-overlay {
   position: absolute;
   inset: 0;
+  border-radius: 6px;
+  background: var(--orbit-plate);
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.36), inset 0 0 1px rgba(0, 0, 0, 0.3);
   pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
@@ -450,99 +517,39 @@ export const ORBIT_UI_STYLES = `/* =============================================
   outline: none;
 }
 
-.orbit-ui-overlay.orbit-ui-overlay-active {
-  outline: 1px solid rgba(122, 215, 255, 0.25);
-  outline-offset: -1px;
-}
-
-/* Trash button injected into the orbit-ui toolbar. Same pill styling
-   as Center / Library / Random group so the toolbar reads
-   consistently. Hidden when the selection is empty so the layout
-   reads cleanly when there's nothing to delete. */
-.orbit-trash-btn {
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 999px;
-  padding: 4px 10px;
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-}
-
+/* Hidden when the selection is empty. */
 .orbit-trash-btn[hidden] {
   display: none !important;
 }
 
-.orbit-trash-btn .material-symbols-outlined {
-  font-size: 13px;
-  line-height: 1;
-  vertical-align: middle;
-  font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
-}
-
-.orbit-trash-btn:hover {
-  background: rgba(60, 30, 30, 0.85);
-  color: #ffd0d0;
-}
-
-/* Preset badge — pill-shaped group mirroring the Random / Zoom groups:
-   \`[label-icon] | [display]\` with a vertical divider. The display
-   shows the active preset's name when the current params match a
-   named preset, otherwise the count (or \`K/N\` when there's a
-   selection). A transparent <select> overlays the whole group as the
-   state holder. */
+/* Preset badge — \`[key] [display]\`. The display shows the active preset's
+   name when the current params match a named preset, otherwise the count
+   (or \`K/N\` when there's a selection). A transparent <select> overlays the
+   whole group as the state holder. */
 .orbit-presets-group {
   position: relative;
   display: inline-flex;
   align-items: center;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 999px;
-  background: var(--orbit-pill-bg);
-  overflow: hidden;
+  gap: 6px;
   cursor: pointer;
   user-select: none;
 }
 
-.orbit-presets-group:hover {
-  background: var(--orbit-pill-hover-bg);
-}
-
-.orbit-presets-icon {
-  padding: 4px 8px;
-  font-size: 0.6rem;
-  line-height: 1;
-  color: var(--orbit-fg);
+.orbit-presets-icon,
+.orbit-presets-display {
   pointer-events: none;
-}
-
-.orbit-presets-icon.material-symbols-outlined {
-  font-size: 13px;
-  vertical-align: middle;
-  font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
 }
 
 .orbit-presets-display {
-  border-left: 1px solid var(--orbit-pill-border);
-  padding: 4px 10px;
-  min-width: 30px;
-  box-sizing: border-box;
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
-  color: var(--orbit-fg);
-  font-variant-numeric: tabular-nums;
+  min-width: 32px;
+  line-height: 20px;
   white-space: nowrap;
   text-align: center;
-  pointer-events: none;
 }
 
 /* Unified custom dropdown — used by Random, Zoom, and the Presets
    menu (replacing the native <select> popups so we can theme them).
-   Anchored under the trigger via JS, sits in document.body. */
+   Anchored under the trigger via JS. */
 .orbit-dropdown-menu {
   position: fixed;
   z-index: 10000;
@@ -550,23 +557,21 @@ export const ORBIT_UI_STYLES = `/* =============================================
   max-height: 60vh;
   overflow-y: auto;
   padding: 4px;
-  border: 1px solid var(--orbit-pill-border);
-  border-radius: 6px;
-  background: var(--orbit-toolbar-bg);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
-  color: var(--orbit-fg);
+  border: 1px solid var(--orbit-screen-edge);
+  border-radius: 4px;
+  background: var(--orbit-screen);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  font: 700 11px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  color: var(--orbit-light);
 }
 
 .orbit-dropdown-menu-item {
   display: block;
   width: 100%;
   /* Reserve space for the active ✓ in the gutter so all items align. */
-  padding: 5px 8px 5px 20px;
+  padding: 6px 10px 6px 20px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 3px;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -577,17 +582,13 @@ export const ORBIT_UI_STYLES = `/* =============================================
 }
 
 .orbit-dropdown-menu-item:hover:not(:disabled) {
-  background: rgba(232, 201, 122, 0.18);
-  color: rgb(255, 230, 170);
+  background: var(--orbit-light);
+  color: var(--orbit-screen);
 }
 
 .orbit-dropdown-menu-item:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: not-allowed;
-}
-
-.orbit-dropdown-menu-item--active {
-  color: rgb(255, 230, 170);
 }
 
 .orbit-dropdown-menu-item--active::before {
@@ -596,14 +597,12 @@ export const ORBIT_UI_STYLES = `/* =============================================
   left: 6px;
   top: 50%;
   transform: translateY(-50%);
-  color: rgb(232, 201, 122);
-  font-weight: 600;
 }
 
 .orbit-dropdown-menu-separator {
   height: 1px;
   margin: 4px 4px;
-  background: #2e3642;
+  background: var(--orbit-screen-edge);
 }
 
 .orbit-presets-select {
@@ -616,92 +615,66 @@ export const ORBIT_UI_STYLES = `/* =============================================
   border: 0;
   background: transparent;
   color: transparent;
-  /* Match the typography of the other native selects (.orbit-zoom,
-     .orbit-random-mix) so the OS dropdown renders options at the same
-     size as theirs. \`font: inherit\` alone wasn't enough on every browser
-     — the shorthand can clobber font-size. Set it explicitly. */
   font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
   cursor: pointer;
   opacity: 0;
 }
 
-/* Style the dropdown options to match the toolbar background. Chromium
-   honors these on <option>; Safari ignores them and falls back to the
-   system style — there's no portable CSS to fully restyle a native
-   <select> popup. */
 .orbit-presets-select option {
-  background-color: #141B25;
-  color: var(--orbit-fg);
-}
-
-.orbit-presets-select option:disabled {
-  color: #5a6678;
+  background-color: #121214;
+  color: #ffcd28;
 }
 
 .orbit-ui-overlay-name-input {
   position: absolute;
   z-index: 2;
-  border: 1px solid rgba(232, 197, 98, 0.7);
+  box-sizing: border-box;
+  height: 26px;
+  border: 1px solid var(--orbit-screen-edge);
   border-radius: 4px;
-  padding: 3px 6px;
-  background: rgba(20, 27, 37, 0.95);
-  color: #f4e8c8;
-  font-size: 12px;
-  line-height: 1.2;
+  padding: 2px 6px;
+  background: var(--orbit-screen);
+  color: var(--orbit-light);
+  font: inherit;
   outline: none;
 }
 
 .orbit-ui-overlay-name-input::placeholder {
-  color: rgba(244, 232, 200, 0.45);
+  color: var(--orbit-light);
+  opacity: 0.45;
 }
 
 .orbit-ui-overlay-name-input:focus {
-  border-color: #e8c562;
-  box-shadow: 0 0 0 2px rgba(232, 197, 98, 0.25);
+  outline: 2px solid var(--orbit-focus);
+  outline-offset: 1px;
 }
 
-/* Portamento bar — overlays the orbit-ui's own detail bar (the bottom
-   slider area) while the calque is open. Anchored to the bottom of
-   .orbit-wrap so FaustOrbitUI's innerHTML resets on .orbit-detail (when
-   a parameter is selected for detail editing) don't wipe it. Same 48 px
-   height as the detail row beneath. Opaque backdrop hides the host's
-   detail content while shown. */
+/* Portamento bar — in place of the orbit-ui's own detail bar while the
+   calque is open. Anchored to the bottom of .orbit-wrap so FaustOrbitUI's
+   innerHTML resets on .orbit-detail don't wipe it. Same height as the
+   detail row beneath, that its opaque background hides; between the
+   screws, that it leaves visible. */
 .orbit-ui-overlay-portamento {
   position: absolute;
-  left: 0;
-  right: 0;
+  left: 28px;
+  right: 28px;
   bottom: 0;
-  height: 48px;
+  height: 58px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 12px;
-  background: rgba(20, 27, 37, 0.96);
-  border-top: 1px solid var(--orbit-toolbar-line);
+  gap: 12px;
+  padding: 0 4px 4px;
+  background: var(--orbit-panel);
   z-index: 4;
-  color: var(--orbit-fg);
-  font: inherit;
-  font-size: 0.6rem;
-  line-height: 1;
   box-sizing: border-box;
 }
 
-/* Compound selector (specificity 0,2,0) so it beats Google Fonts'
-   \`.material-symbols-outlined { font-size: 24px }\` rule (0,1,0) which
-   loads from the CDN AFTER our stylesheet and would otherwise win the
-   tie. The top-toolbar icons (Center / Random / Zoom / Library /
-   Trash / Presets) survive for the same reason — their selectors are
-   already compound. */
 .orbit-ui-overlay-portamento-icon.material-symbols-outlined,
 .orbit-ui-overlay-portamento-icon {
-  font-size: 13px;
+  font-size: 18px;
   line-height: 1;
   font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
-  color: var(--orbit-fg-muted);
-  /* Non-interactive labels — disable text-cursor on hover and prevent
-     accidental selection of the underlying glyph name. */
+  color: var(--orbit-ink);
   cursor: default;
   user-select: none;
 }
@@ -717,60 +690,20 @@ export const ORBIT_UI_STYLES = `/* =============================================
   min-width: 0;
 }
 
-.orbit-ui-overlay-portamento input[type='range'] {
-  flex: 1;
-  -webkit-appearance: none;
-  appearance: none;
-  height: 4px;
-  /* Padding / border explicit to 0 so a host's generic
-     \`input { padding: …; border: … }\` rule cannot bleed through. */
-  padding: 0;
-  border: 0;
-  border-radius: 2px;
-  background: var(--orbit-toolbar-line);
-  outline: none;
-  cursor: pointer;
-  margin: 0;
-}
-
-.orbit-ui-overlay-portamento input[type='range']::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--orbit-fg);
-  border: 2px solid var(--orbit-bg);
-  cursor: pointer;
-}
-
-.orbit-ui-overlay-portamento input[type='range']::-moz-range-thumb {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--orbit-fg);
-  border: 2px solid var(--orbit-bg);
-  cursor: pointer;
-}
-
 .orbit-ui-overlay-portamento-value {
-  min-width: 56px;
+  min-width: 52px;
   text-align: right;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
-  color: var(--orbit-fg-muted);
+  color: var(--orbit-quiet);
   white-space: nowrap;
-}
-
-/* Each slider keeps a usable minimum so it never collapses to nothing. */
-.orbit-ui-overlay-portamento input[type='range'] {
-  min-width: 40px;
 }
 
 /* Tier 1: shed the inline value labels — the slider thumbs already
    encode the value. Reveal them again while the user is dragging or
    has focused the matching slider (\`is-active\` driven by JS), as a
-   small bubble centred above the thumb so it doesn't need horizontal
-   room. With the labels gone, the sliders' flex:1 takes over the slot
-   and they grow to fill it. */
+   small display centred above the thumb so it doesn't need horizontal
+   room. */
 @container orbit-detail (max-width: 480px) {
   .orbit-ui-overlay-portamento-value {
     display: none;
@@ -778,50 +711,23 @@ export const ORBIT_UI_STYLES = `/* =============================================
   .orbit-ui-overlay-portamento-value.is-active {
     display: inline-block;
     position: absolute;
-    top: 0;
+    top: -8px;
     /* \`left\` is set inline by JS to follow the thumb. */
     transform: translateX(-50%);
     min-width: 0;
     padding: 1px 6px;
-    border: 1px solid rgba(122, 215, 255, 0.45);
+    border: 1px solid var(--orbit-screen-edge);
     border-radius: 4px;
-    background: rgba(20, 27, 37, 0.96);
-    color: var(--orbit-accent-fg);
+    background: var(--orbit-screen);
+    color: var(--orbit-light);
+    font-weight: 700;
     pointer-events: none;
     z-index: 5;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   }
 }
 
-/* Mirror the \`.orbit-center-btn\` / \`.orbit-random-btn\` pill so the
-   loop play/stop button reads as part of the same toolbar family. */
-.orbit-ui-overlay-loop-btn {
-  border: 1px solid var(--orbit-pill-border);
-  background: var(--orbit-pill-bg);
-  color: var(--orbit-fg);
-  font-size: 0.6rem;
-  line-height: 1;
-  padding: 4px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-/* Compound selector (specificity 0,2,0) so we beat Google Fonts'
-   \`.material-symbols-outlined { font-size: 24px }\` rule (0,1,0).
-   The button itself carries the Material class — its sole content is
-   the play / stop glyph. */
-.orbit-ui-overlay-loop-btn.material-symbols-outlined {
-  font-size: 13px;
-  font-variation-settings: "FILL" 0, "wght" 500, "GRAD" 0, "opsz" 20;
-}
-
-.orbit-ui-overlay-loop-btn:hover:not(:disabled) {
-  background: var(--orbit-pill-hover-bg);
-}
-
 .orbit-ui-overlay-loop-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 `;
-//# sourceMappingURL=orbit-ui-styles.js.map

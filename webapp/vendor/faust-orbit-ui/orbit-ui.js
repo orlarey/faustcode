@@ -1233,4 +1233,3 @@ function isSelectionEntry(value) {
         && typeof v.uiHash === 'string'
         && typeof v.configHash === 'string';
 }
-//# sourceMappingURL=orbit-ui.js.map

@@ -1,3 +1,4 @@
+import { CAP_HIT_RADIUS, capScale, drawCap, drawCapName, drawCenter, drawGrid, drawHint, drawOrbitMarks } from './orbit-look.js';
 import { FaustUICore } from './faust-core-ui.js';
 import { isFaustInputWidgetType, parseFaustUiControlsFromUnknown } from './faust-ui-parse.js';
 // Clamps a number to an inclusive [min, max] range.
@@ -60,6 +61,9 @@ export class FaustOrbitUI extends FaustUICore {
     disabledPaths; // Set of paths disabled by default in this Orbit instance.
     controlOrder; // Stable order of controls used for angular placement fallback.
     paramValues; // Last known parameter values, indexed by path.
+    gridOrigin; // Grid origin used to keep background grid visually stable.
+    initialOuterRadius; // Reference outer radius used for grid spacing consistency.
+    hoverMode = null; // What is under the pointer.
     pointer; // Current pointer drag session state.
     resizeObserver; // Resize observer bound to canvas container.
     rafId; // Pending requestAnimationFrame id for deferred drawing.
@@ -70,8 +74,6 @@ export class FaustOrbitUI extends FaustUICore {
     renderScale; // Current world-to-screen scale factor derived from zoom.
     renderOffsetX; // Current x translation applied by zoom transform.
     renderOffsetY; // Current y translation applied by zoom transform.
-    gridOrigin; // Grid origin used to keep background grid visually stable.
-    initialOuterRadius; // Reference outer radius used for grid spacing consistency.
     hoverHint; // Current hover tooltip state, if any.
     tooltips; // Optional tooltip strings injected by host app.
     state; // Internal authoritative Orbit state.
@@ -876,13 +878,20 @@ export class FaustOrbitUI extends FaustUICore {
     }
     // Hit-tests controls, center handle, and outer ring.
     _hitTest(x, y) {
+        // The nearest cap: they can overlap.
         const paths = Object.keys(this.state.controls);
+        let nearest = null;
+        let nearestDistance = CAP_HIT_RADIUS * capScale(paths.length, this.state.outerRadius);
         for (const path of paths) {
             const c = this.state.controls[path];
             const d = Math.hypot(c.x - x, c.y - y);
-            if (d <= 12)
-                return { mode: 'slider', path };
+            if (d <= nearestDistance) {
+                nearest = path;
+                nearestDistance = d;
+            }
         }
+        if (nearest !== null)
+            return { mode: 'slider', path: nearest };
         const centerDistance = Math.hypot(this.state.center.x - x, this.state.center.y - y);
         if (centerDistance <= this.state.innerRadius + 6)
             return { mode: 'center' };
@@ -892,6 +901,7 @@ export class FaustOrbitUI extends FaustUICore {
     }
     // Applies the cursor style corresponding to current interaction mode.
     _updateCursor(mode) {
+        this.hoverMode = mode;
         if (mode === 'slider') {
             this.canvas.style.cursor = 'pointer';
             return;
@@ -1005,7 +1015,7 @@ export class FaustOrbitUI extends FaustUICore {
             this._emitValueForControl(control);
         }
     }
-    // Draws grid, rings, controls, labels, and hover tooltip on canvas.
+    // Draws the grid, the marks of the orbit, its centre, the controls, labels, and hover tooltip on canvas.
     _drawNow() {
         if (!this.ctx || !this.canvas)
             return;
@@ -1022,111 +1032,33 @@ export class FaustOrbitUI extends FaustUICore {
         const maxY = minY + drawHeight;
         const ctx = this.ctx;
         ctx.clearRect(minX, minY, drawWidth, drawHeight);
-        ctx.fillStyle = '#111';
-        ctx.fillRect(minX, minY, drawWidth, drawHeight);
-        const gridStep = Math.max(8, (this.initialOuterRadius || this.state.outerRadius) / 2);
-        const gridOrigin = this.gridOrigin || this.state.center;
-        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
-        ctx.lineWidth = 1;
-        for (let x = gridOrigin.x; x <= maxX; x += gridStep) {
-            ctx.beginPath();
-            ctx.moveTo(Math.round(x) + 0.5, minY);
-            ctx.lineTo(Math.round(x) + 0.5, maxY);
-            ctx.stroke();
-        }
-        for (let x = gridOrigin.x - gridStep; x >= minX; x -= gridStep) {
-            ctx.beginPath();
-            ctx.moveTo(Math.round(x) + 0.5, minY);
-            ctx.lineTo(Math.round(x) + 0.5, maxY);
-            ctx.stroke();
-        }
-        for (let y = gridOrigin.y; y <= maxY; y += gridStep) {
-            ctx.beginPath();
-            ctx.moveTo(minX, Math.round(y) + 0.5);
-            ctx.lineTo(maxX, Math.round(y) + 0.5);
-            ctx.stroke();
-        }
-        for (let y = gridOrigin.y - gridStep; y >= minY; y -= gridStep) {
-            ctx.beginPath();
-            ctx.moveTo(minX, Math.round(y) + 0.5);
-            ctx.lineTo(maxX, Math.round(y) + 0.5);
-            ctx.stroke();
-        }
-        ctx.strokeStyle = 'rgba(255,255,255,0.2)';
-        ctx.beginPath();
-        ctx.arc(this.state.center.x, this.state.center.y, this.state.outerRadius, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.fillStyle = 'rgba(250,250,250,0.15)';
-        ctx.beginPath();
-        ctx.arc(this.state.center.x, this.state.center.y, this.state.innerRadius, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(250,250,250,0.35)';
-        ctx.stroke();
-        // Subtle crosshair at draggable center.
-        const crossHalf = Math.max(4, Math.min(8, this.state.innerRadius * 0.28));
-        ctx.strokeStyle = 'rgba(255,255,255,0.32)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(this.state.center.x - crossHalf, this.state.center.y + 0.5);
-        ctx.lineTo(this.state.center.x + crossHalf, this.state.center.y + 0.5);
-        ctx.moveTo(this.state.center.x + 0.5, this.state.center.y - crossHalf);
-        ctx.lineTo(this.state.center.x + 0.5, this.state.center.y + crossHalf);
-        ctx.stroke();
-        ctx.font = '11px system-ui, sans-serif';
-        for (const control of Object.values(this.state.controls)) {
-            const iconColor = control.enabled ? control.color : 'rgba(85,85,85,0.5)';
-            const labelColor = control.enabled ? 'rgba(255,255,255,0.85)' : 'rgba(105,105,105,0.68)';
+        const { center, innerRadius, outerRadius } = this.state;
+        // The grid stays where it is when the centre or the circle moves.
+        const gridStep = Math.max(8, (this.initialOuterRadius || outerRadius) / 2);
+        drawGrid(ctx, this.gridOrigin || center, gridStep, { minX, minY, maxX, maxY });
+        const outerHeld = this.pointer ? this.pointer.mode === 'outer' : this.hoverMode === 'outer';
+        drawOrbitMarks(ctx, center.x, center.y, innerRadius, outerRadius, outerHeld);
+        drawCenter(ctx, center.x, center.y, innerRadius);
+        const controls = Object.values(this.state.controls);
+        const caps = capScale(controls.length, outerRadius);
+        for (const control of controls) {
             const value = this._valueFromPosition(control, control.x, control.y);
-            const normalized = clamp((value - control.min) / (control.max - control.min), 0, 1);
-            const ringRadius = 11;
-            const ringStart = -Math.PI / 2;
-            const ringEnd = ringStart + (Math.PI * 2 * normalized);
-            ctx.lineWidth = 2;
-            ctx.lineCap = 'round';
-            ctx.strokeStyle = control.enabled ? 'rgba(255,255,255,0.2)' : 'rgba(180,180,180,0.12)';
-            ctx.beginPath();
-            ctx.arc(control.x, control.y, ringRadius, 0, Math.PI * 2);
-            ctx.stroke();
-            if (normalized > 0.001) {
-                ctx.strokeStyle = control.enabled ? 'rgba(255,255,255,0.95)' : 'rgba(200,200,200,0.45)';
-                ctx.beginPath();
-                ctx.arc(control.x, control.y, ringRadius, ringStart, ringEnd);
-                ctx.stroke();
-            }
-            ctx.fillStyle = iconColor;
-            ctx.beginPath();
-            ctx.arc(control.x, control.y, 8, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = control.enabled ? 'rgba(0,0,0,0.6)' : 'rgba(60,60,60,0.82)';
-            ctx.stroke();
-            ctx.lineCap = 'butt';
-            const label = control.label.length > 16 ? `${control.label.slice(0, 15)}...` : control.label;
-            ctx.fillStyle = labelColor;
-            ctx.fillText(label, control.x + 10, control.y - 10);
+            const level = clamp((value - control.min) / (control.max - control.min), 0, 1);
+            drawCap(ctx, control.x, control.y, {
+                color: control.color,
+                level,
+                enabled: control.enabled,
+                selected: control.path === this.activePath,
+                scale: caps
+            });
         }
-        if (this.hoverHint && !this.pointer) {
-            const text = this.hoverHint.text || '';
-            if (text) {
-                ctx.font = '11px system-ui, sans-serif';
-                const padX = 8;
-                const padY = 5;
-                const textWidth = ctx.measureText(text).width;
-                const boxW = Math.ceil(textWidth + padX * 2);
-                const boxH = 22;
-                const desiredX = this.hoverHint.x + 14;
-                const desiredY = this.hoverHint.y - 30;
-                const boxX = clamp(desiredX, minX + 4, maxX - boxW - 4);
-                const boxY = clamp(desiredY, minY + 4, maxY - boxH - 4);
-                ctx.fillStyle = 'rgba(8, 10, 14, 0.9)';
-                ctx.strokeStyle = this.hoverHint.accent || 'rgba(255,255,255,0.45)';
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.roundRect(boxX, boxY, boxW, boxH, 6);
-                ctx.fill();
-                ctx.stroke();
-                ctx.fillStyle = 'rgba(236, 242, 249, 0.95)';
-                ctx.fillText(text, boxX + padX, boxY + boxH - padY - 2);
-            }
+        // The names over all the caps.
+        for (const control of controls) {
+            const label = control.label.length > 16 ? `${control.label.slice(0, 15)}…` : control.label;
+            drawCapName(ctx, label, control.x, control.y, control.x < center.x - 8, control.enabled, control.path === this.activePath, caps);
+        }
+        if (this.hoverHint && this.hoverHint.text && !this.pointer) {
+            drawHint(ctx, this.hoverHint.text, this.hoverHint.x + 14, this.hoverHint.y - 30, { minX, minY, maxX, maxY }, this.hoverHint.accent);
         }
     }
     // Sets the active control path and refreshes the detail panel.
@@ -1135,6 +1067,7 @@ export class FaustOrbitUI extends FaustUICore {
             return;
         this.activePath = path;
         this._updateDetailPanel();
+        this._requestRender();
     }
     // Navigates to the next/previous control in the ordered control list.
     _navigateControl(direction) {
@@ -1178,20 +1111,17 @@ export class FaustOrbitUI extends FaustUICore {
             this._applyDetailValue(control, down ? 1 : 0);
             if (down) {
                 const b = this.detailEl.querySelector('.orbit-detail-btn');
-                if (b) {
-                    b.style.borderColor = control.color;
-                    b.style.background = control.color;
-                    b.style.color = '#0d1016';
-                }
+                if (b)
+                    b.classList.add('orbit-detail-btn--active');
             }
             return;
         }
         if (control.type === 'checkbox') {
             if (down) {
-                // Visual feedback on press: highlight border with control color.
+                // Visual feedback on press.
                 const b = this.detailEl.querySelector('.orbit-detail-btn');
                 if (b)
-                    b.style.borderColor = control.color;
+                    b.classList.add('orbit-detail-btn--pressed');
             }
             else {
                 // Toggle on release.
@@ -1260,21 +1190,16 @@ export class FaustOrbitUI extends FaustUICore {
           <span class="orbit-detail-name">${control.label}</span>
         </div>
         <div class="orbit-detail-button-wrap">
-          <button type="button" class="orbit-detail-btn">Trigger</button>
+          <button type="button" class="orbit-detail-btn orbit-detail-trigger" aria-label="${control.label}"></button>
         </div>`;
             const btn = this.detailEl.querySelector('.orbit-detail-btn');
             if (btn) {
-                const styleBtn = (el, active) => {
-                    el.style.borderColor = active ? control.color : '';
-                    el.style.background = active ? control.color : '';
-                    el.style.color = active ? '#0d1016' : '';
-                };
                 btn.addEventListener('pointerdown', () => {
                     this._applyDetailValue(control, 1);
                     // _applyDetailValue rebuilds the DOM, so re-query the new button.
                     const b = this.detailEl.querySelector('.orbit-detail-btn');
                     if (b)
-                        styleBtn(b, true);
+                        b.classList.add('orbit-detail-btn--active');
                 });
                 btn.addEventListener('pointerup', () => {
                     this._applyDetailValue(control, 0);
@@ -1293,14 +1218,9 @@ export class FaustOrbitUI extends FaustUICore {
           <span class="orbit-detail-name">${control.label}</span>
         </div>
         <div class="orbit-detail-button-wrap">
-          <button type="button" class="orbit-detail-btn">${control.label}</button>
+          <button type="button" class="orbit-detail-btn orbit-detail-key${checked ? ' orbit-detail-btn--active' : ''}" aria-label="${control.label}" aria-pressed="${checked}"></button>
         </div>`;
             const btn = this.detailEl.querySelector('.orbit-detail-btn');
-            if (btn && checked) {
-                btn.style.borderColor = control.color;
-                btn.style.background = control.color;
-                btn.style.color = '#0d1016';
-            }
             if (btn) {
                 btn.addEventListener('click', () => {
                     this._applyDetailValue(control, checked ? 0 : 1);
@@ -1340,9 +1260,7 @@ export class FaustOrbitUI extends FaustUICore {
             this.detailEl.querySelectorAll('.orbit-detail-radio').forEach(btn => {
                 const el = btn;
                 if (Number(el.dataset.value) === rounded) {
-                    el.style.borderColor = control.color;
-                    el.style.background = control.color;
-                    el.style.color = '#0d1016';
+                    el.classList.add('orbit-detail-btn--active');
                 }
                 el.addEventListener('click', () => {
                     this._applyDetailValue(control, Number(el.dataset.value));
@@ -1358,11 +1276,13 @@ export class FaustOrbitUI extends FaustUICore {
         <span class="orbit-detail-name">${control.label}</span>
       </div>
       <div class="orbit-detail-slider-wrap">
-        <input type="text" class="orbit-detail-value" value="${displayValue}">
-        <input type="range" class="orbit-detail-range"
+        <span class="orbit-fader"><i></i>
+          <input type="range" class="orbit-detail-range" aria-label="${control.label}"
+               title="${this._formatValue(control.min, control.step, control.unit)} … ${this._formatValue(control.max, control.step, control.unit)}"
                min="${control.min}" max="${control.max}" step="${control.step || 'any'}"
                value="${value}">
-        <span class="orbit-detail-bound">${this._formatValue(control.max, control.step, control.unit)}</span>
+        </span>
+        <input type="text" class="orbit-detail-value" value="${displayValue}">
       </div>`;
         const rangeInput = this.detailEl.querySelector('.orbit-detail-range');
         const valueInput = this.detailEl.querySelector('.orbit-detail-value');
@@ -1486,4 +1406,3 @@ export class FaustOrbitUI extends FaustUICore {
         }
     }
 }
-//# sourceMappingURL=faust-orbit-ui.js.map

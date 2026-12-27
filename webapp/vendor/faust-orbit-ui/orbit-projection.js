@@ -259,4 +259,3 @@ function unit(v) {
         return v.slice();
     return v.map((c) => c / norm);
 }
-//# sourceMappingURL=orbit-projection.js.map

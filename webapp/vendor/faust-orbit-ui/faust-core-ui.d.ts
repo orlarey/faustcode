@@ -28,4 +28,3 @@ export declare class FaustUICore {
     private flushPending;
     protected _flushPending(): void;
 }
-//# sourceMappingURL=faust-core-ui.d.ts.map

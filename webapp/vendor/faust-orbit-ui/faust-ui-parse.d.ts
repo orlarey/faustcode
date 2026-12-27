@@ -35,4 +35,3 @@ export declare function parseFaustUiAstFromUnknown(input: unknown): FaustUiAstNo
 export declare function flattenFaustUiAstToItems(ast: FaustUiAstNode[]): FaustUIItem[];
 export declare function parseFaustUiItemsFromUnknown(input: unknown): FaustUIItem[];
 export declare function parseFaustUiControlsFromUnknown(input: unknown): FaustUiControlSpec[];
-//# sourceMappingURL=faust-ui-parse.d.ts.map

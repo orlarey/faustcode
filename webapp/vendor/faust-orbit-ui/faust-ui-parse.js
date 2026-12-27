@@ -17,6 +17,7 @@ function isFaustGroupType(type) {
     return type === 'vgroup' || type === 'hgroup' || type === 'tgroup';
 }
 // Parses a Faust menu/radio style string like "menu{'Noise':0;'Sawtooth':1;'Square':2}".
+// The JSON of a compiled program has the labels between dashes: "menu{-Noise-:0;…}".
 function parseMenuStyle(style) {
     const match = style.match(/^(menu|radio)\s*\{(.+)\}$/);
     if (!match)
@@ -24,9 +25,9 @@ function parseMenuStyle(style) {
     const menuStyle = match[1];
     const entries = [];
     for (const pair of match[2].split(';')) {
-        const m = pair.match(/^\s*'([^']+)'\s*:\s*(-?[\d.]+)\s*$/);
+        const m = pair.match(/^\s*(?:'([^']+)'|-(.+)-)\s*:\s*([-+]?[\d.]+(?:[eE][-+]?\d+)?)\s*$/);
         if (m)
-            entries.push({ label: m[1], value: Number(m[2]) });
+            entries.push({ label: m[1] ?? m[2], value: Number(m[3]) });
     }
     return entries.length > 0 ? { entries, menuStyle } : undefined;
 }
@@ -140,4 +141,3 @@ export function parseFaustUiItemsFromUnknown(input) {
 export function parseFaustUiControlsFromUnknown(input) {
     return parseFaustUiItemsFromUnknown(input);
 }
-//# sourceMappingURL=faust-ui-parse.js.map

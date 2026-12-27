@@ -40,8 +40,8 @@ don't have to fight Chrome's ES module cache while iterating.
   - **svg** — block diagram, clickable from the outer `process` down to
     every nested expression
   - **run** — audio engine with the controls on the left, as the front panel
-    of a hardware module (faust-modular-ui, 0.31.0), an orbit-style knob
-    layout on the right, polyphony / MIDI selectors, Rec, and an
+    of a hardware module (faust-modular-ui), the Orbit on the right
+    (faust-orbit-ui), polyphony / MIDI selectors, Rec, and an
     oscilloscope + spectrum analyser at the bottom
 
   (The **signals** and **tasks** views, DOT graphs of the compiled program,

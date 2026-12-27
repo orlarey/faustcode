@@ -135,4 +135,3 @@ export class FaustUICore {
         this.flushPending();
     }
 }
-//# sourceMappingURL=faust-core-ui.js.map

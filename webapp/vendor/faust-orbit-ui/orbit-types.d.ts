@@ -52,4 +52,3 @@ export type TrajectoryEvent = {
     transitionLevel?: 0 | 1;
     loopContext?: string;
 };
-//# sourceMappingURL=orbit-types.d.ts.map

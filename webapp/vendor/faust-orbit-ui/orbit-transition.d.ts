@@ -18,4 +18,3 @@ export declare class TransitionTimer {
 export declare function lerpConfig(start: Readonly<Record<string, number>>, target: Readonly<Record<string, number>>, alpha: number, addresses: ReadonlyArray<string>): Record<string, number>;
 /** Component-wise linear interpolation between two 2D centres. */
 export declare function lerpCenter(start: readonly [number, number], target: readonly [number, number], alpha: number): readonly [number, number];
-//# sourceMappingURL=orbit-transition.d.ts.map

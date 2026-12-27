@@ -1,13 +1,3 @@
-/**
- * OrbitCalque — niveau-1 overlay that projects the preset library onto a 2D
- * plane (PCA) and lets the user navigate by clicking presets or dragging
- * a centre marker (Shepard interpolation).
- *
- * Step 2.A: read-only navigation (recall + Shepard).
- * Step 2.B.2: multi-selection (shift+click toggle, shift+drag marquee) and
- *             trash button — emits onSelectionChange / onTrashSelected up
- *             to OrbitUI which mutates the library cache.
- */
 import { type ParamSpec } from './orbit-projection.js';
 import type { Preset } from './orbit-types.js';
 export type OrbitCalqueOptions = {
@@ -164,8 +154,8 @@ export declare class OrbitCalque {
     private recomputeProjectedPositions;
     /**
      * Cluster-spread step: presets whose raw projection lands within
-     * ~4% of the bounds extent of each other are detected via a union-find
-     * and fanned out on a circle of ~2.5% extent radius, ordered by their
+     * ~8% of the bounds extent of each other are detected via a union-find
+     * and fanned out on a circle of ~5% extent radius, ordered by their
      * lastSeenAt rank (so the angular arrangement is stable across redraws).
      */
     private recomputeVisualPositions;
@@ -174,7 +164,6 @@ export declare class OrbitCalque {
     private render;
     private drawHoverTooltip;
     private drawMarquee;
-    private drawHint;
     private canvasToProj;
     private hitTestPreset;
     private hitTestCentre;
@@ -276,4 +265,3 @@ export declare class OrbitCalque {
     private commitNameEditing;
     private cancelNameEditing;
 }
-//# sourceMappingURL=orbit-calque.d.ts.map

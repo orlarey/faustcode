@@ -8,16 +8,13 @@
  *             trash button — emits onSelectionChange / onTrashSelected up
  *             to OrbitUI which mutates the library cache.
  */
+import { CAP_HIT_RADIUS, CAP_RADIUS, drawCap, drawHint, drawMarker, drawMessage, MARKER_RADIUS } from './orbit-look.js';
 import { computeProjection, projectConfig, shepardInterpolate, } from './orbit-projection.js';
 import { lerpCenter } from './orbit-transition.js';
 import { openDropdownMenu } from './orbit-dropdown.js';
-const DISK_RADIUS_PX = 8;
-const RING_RADIUS_PX = 11;
-const POINT_HIT_RADIUS_PX = 13;
-const CENTER_RADIUS_PX = 8;
-const CENTER_HIT_RADIUS_PX = 14;
+const POINT_HIT_RADIUS_PX = CAP_HIT_RADIUS;
+const CENTER_HIT_RADIUS_PX = MARKER_RADIUS;
 const MARGIN_PX = 24;
-const SELECTION_RING_RADIUS_PX = 14;
 const CONTRIBUTION_THRESHOLD = 0.001;
 /** Portamento bounds (ms) — same convention as webdaw. The slider runs
  *  on integer [0, SLIDER_RES] with a log map t = min·(max/min)^(s/RES). */
@@ -175,7 +172,7 @@ export class OrbitCalque {
         this.portamentoSlider.value = String(valueToLogSlider(this.portamentoMs, PORTAMENTO_MIN_MS, PORTAMENTO_MAX_MS));
         this.portamentoSlider.title = 'Portamento glide time';
         this.portamentoSlider.className = 'orbit-pt-slider';
-        ptSlot.appendChild(this.portamentoSlider);
+        ptSlot.appendChild(fader(this.portamentoSlider));
         this.portamentoLabel = document.createElement('span');
         this.portamentoLabel.className = 'orbit-ui-overlay-portamento-value orbit-pt-value';
         this.portamentoLabel.textContent = formatMs(this.portamentoMs);
@@ -196,6 +193,7 @@ export class OrbitCalque {
         this.loopButton.className = 'orbit-ui-overlay-loop-btn material-symbols-outlined';
         this.loopButton.textContent = 'play_arrow';
         this.loopButton.title = 'Loop the selection';
+        this.loopButton.setAttribute('aria-pressed', 'false');
         this.loopButton.disabled = true;
         this.loopButton.addEventListener('click', () => {
             if (this.loop.kind !== 'inactive')
@@ -215,7 +213,7 @@ export class OrbitCalque {
         this.loopSlider.value = String(valueToLogSlider(cycleMsToBpm(this.loopMs), LOOP_MIN_BPM, LOOP_MAX_BPM));
         this.loopSlider.title = 'Loop tempo';
         this.loopSlider.className = 'orbit-loop-slider';
-        loopSlot.appendChild(this.loopSlider);
+        loopSlot.appendChild(fader(this.loopSlider));
         this.loopLabel = document.createElement('span');
         this.loopLabel.className = 'orbit-ui-overlay-portamento-value orbit-loop-value';
         this.loopLabel.textContent = `${cycleMsToBpm(this.loopMs)} BPM`;
@@ -239,7 +237,7 @@ export class OrbitCalque {
         this.portamentoBar.appendChild(loopIcon);
         this.portamentoBar.style.display = 'none';
         // Append to .orbit-wrap (positioning context) so the bar covers the
-        // bottom 48 px (where .orbit-detail sits) while the calque is open.
+        // bottom row (where .orbit-detail sits) while the calque is open.
         // Critically NOT inside .orbit-detail itself: FaustOrbitUI rewrites
         // its innerHTML when a parameter is selected for detail editing,
         // which would wipe the bar.
@@ -442,8 +440,8 @@ export class OrbitCalque {
     }
     /**
      * Cluster-spread step: presets whose raw projection lands within
-     * ~4% of the bounds extent of each other are detected via a union-find
-     * and fanned out on a circle of ~2.5% extent radius, ordered by their
+     * ~8% of the bounds extent of each other are detected via a union-find
+     * and fanned out on a circle of ~5% extent radius, ordered by their
      * lastSeenAt rank (so the angular arrangement is stable across redraws).
      */
     recomputeVisualPositions() {
@@ -456,8 +454,8 @@ export class OrbitCalque {
         const xRange = this.bounds.maxX - this.bounds.minX;
         const yRange = this.bounds.maxY - this.bounds.minY;
         const extent = Math.max(xRange, yRange) || 1;
-        const threshold = 0.04 * extent;
-        const baseRadius = 0.025 * extent;
+        const threshold = 0.08 * extent;
+        const baseRadius = 0.05 * extent;
         // Union-find on raw projection-space distance.
         const parent = new Array(n);
         for (let i = 0; i < n; i += 1)
@@ -573,10 +571,8 @@ export class OrbitCalque {
         const ctx = this.ctx;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, cssW, cssH);
-        ctx.fillStyle = 'rgba(13, 16, 22, 0.95)';
-        ctx.fillRect(0, 0, cssW, cssH);
         if (!this.projection || !this.bounds) {
-            this.drawHint(ctx, cssW, cssH, 'Library is empty');
+            drawMessage(ctx, 'Library is empty', cssW / 2, cssH / 2 + MARKER_RADIUS + 18);
             this.drawMarquee(ctx);
             return;
         }
@@ -590,68 +586,25 @@ export class OrbitCalque {
             const w = weights[i] ?? 0;
             const named = typeof preset.name === 'string' && preset.name.length > 0;
             const selected = this.selection.has(preset.configHash);
-            // Outer selection ring (cyan).
-            if (selected) {
-                ctx.beginPath();
-                ctx.arc(px, py, SELECTION_RING_RADIUS_PX, 0, Math.PI * 2);
-                ctx.strokeStyle = 'rgba(122, 215, 255, 0.95)';
-                ctx.lineWidth = 2;
-                ctx.stroke();
-            }
-            // Background ring (faint white) + contribution arc (bright white).
-            // Arc length encodes this preset's normalised Shepard weight in
-            // ψ(centre), starting at -π/2 and growing clockwise. Same convention
-            // as the orbit-ui parameter widget arcs.
-            ctx.lineWidth = 2;
-            ctx.lineCap = 'round';
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.20)';
-            ctx.beginPath();
-            ctx.arc(px, py, RING_RADIUS_PX, 0, Math.PI * 2);
-            ctx.stroke();
-            if (w > CONTRIBUTION_THRESHOLD) {
-                ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
-                ctx.beginPath();
-                ctx.arc(px, py, RING_RADIUS_PX, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * w);
-                ctx.stroke();
-            }
-            ctx.lineCap = 'butt';
-            // Filled disc (pink anonymous, gold named).
-            ctx.beginPath();
-            ctx.arc(px, py, DISK_RADIUS_PX, 0, Math.PI * 2);
-            ctx.fillStyle = named ? PRESET_FILL_NAMED : PRESET_FILL_ANONYMOUS;
-            ctx.fill();
-            ctx.lineWidth = 1;
-            ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
-            ctx.stroke();
-            // Order-rank digit (1-based, lastSeenAt ascending).
+            // The arc is this preset's normalised Shepard weight in ψ(centre), the
+            // digit its rank (1-based, lastSeenAt ascending).
             const rank = this.orderRank.get(preset.configHash);
-            if (rank !== undefined) {
-                ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
-                ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText(String(rank), px, py + 0.5);
-            }
+            drawCap(ctx, px, py, {
+                color: named ? PRESET_FILL_NAMED : PRESET_FILL_ANONYMOUS,
+                level: w > CONTRIBUTION_THRESHOLD ? w : 0,
+                selected,
+                text: rank === undefined ? '' : String(rank),
+            });
         }
         this.drawHoverTooltip(ctx, map, cssW, cssH);
         if (this.centerProj) {
             const cx = map.x(this.centerProj[0]);
             const cy = map.y(this.centerProj[1]);
-            ctx.strokeStyle = '#7ad7ff';
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.moveTo(cx - CENTER_RADIUS_PX, cy);
-            ctx.lineTo(cx + CENTER_RADIUS_PX, cy);
-            ctx.moveTo(cx, cy - CENTER_RADIUS_PX);
-            ctx.lineTo(cx, cy + CENTER_RADIUS_PX);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(cx, cy, CENTER_RADIUS_PX, 0, Math.PI * 2);
-            ctx.stroke();
+            drawMarker(ctx, cx, cy);
         }
         this.drawMarquee(ctx);
         if (this.library.length === 0) {
-            this.drawHint(ctx, cssW, cssH, 'Library is empty');
+            drawMessage(ctx, 'Library is empty', cssW / 2, cssH / 2 + MARKER_RADIUS + 18);
         }
     }
     drawHoverTooltip(ctx, map, cssW, cssH) {
@@ -668,30 +621,11 @@ export class OrbitCalque {
         const py = map.y(pos[1]);
         const named = typeof preset.name === 'string' && preset.name.length > 0;
         const label = named ? preset.name : '(anon)';
-        ctx.font = '12px system-ui, -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        const padX = 7;
-        const metrics = ctx.measureText(label);
-        const w = Math.ceil(metrics.width) + padX * 2;
-        const h = 18;
-        let cx = px;
-        let cy = py + RING_RADIUS_PX + 14;
-        // Flip above the disc when there isn't room below.
-        if (cy + h / 2 > cssH - 4)
-            cy = py - RING_RADIUS_PX - 14;
-        // Keep the box on-canvas horizontally.
-        cx = Math.max(w / 2 + 4, Math.min(cssW - w / 2 - 4, cx));
-        const x = cx - w / 2;
-        const y = cy - h / 2;
-        ctx.fillStyle = 'rgba(20, 27, 37, 0.95)';
-        ctx.strokeStyle = named ? 'rgba(232, 197, 98, 0.7)' : 'rgba(232, 110, 158, 0.6)';
-        ctx.lineWidth = 1;
-        roundRect(ctx, x, y, w, h, 5);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = named ? '#f4e8c8' : '#f6d9e6';
-        ctx.fillText(label, cx, cy);
+        ctx.font = '700 11px system-ui, -apple-system, sans-serif';
+        const w = ctx.measureText(label).width + 16;
+        // Below the cap, or above it when there isn't room.
+        const y = py + 48 > cssH ? py - 42 : py + 20;
+        drawHint(ctx, label, px - w / 2, y, { minX: 0, minY: 0, maxX: cssW, maxY: cssH });
     }
     drawMarquee(ctx) {
         const m = this.marquee;
@@ -701,20 +635,13 @@ export class OrbitCalque {
         const y = Math.min(m.startY, m.endY);
         const w = Math.abs(m.endX - m.startX);
         const h = Math.abs(m.endY - m.startY);
-        ctx.fillStyle = 'rgba(122, 215, 255, 0.10)';
+        ctx.fillStyle = 'rgba(0, 118, 190, 0.10)';
         ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = 'rgba(122, 215, 255, 0.85)';
+        ctx.strokeStyle = 'rgba(0, 118, 190, 0.85)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 3]);
         ctx.strokeRect(x, y, w, h);
         ctx.setLineDash([]);
-    }
-    drawHint(ctx, w, h, msg) {
-        ctx.fillStyle = 'rgba(185, 204, 223, 0.85)';
-        ctx.font = '13px system-ui, -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(msg, w / 2, h / 2);
     }
     // ------------------------------------------------------------------------
     canvasToProj(clientX, clientY) {
@@ -1152,6 +1079,7 @@ export class OrbitCalque {
             startedAt: performance.now(),
         };
         this.loopButton.textContent = 'stop';
+        this.loopButton.setAttribute('aria-pressed', 'true');
         this.loopButton.title = 'Stop loop';
         this.scheduleRafTick();
     }
@@ -1161,6 +1089,7 @@ export class OrbitCalque {
         this.loop = { kind: 'inactive' };
         this.loopButton.textContent = 'play_arrow';
         this.loopButton.title = 'Loop the selection';
+        this.loopButton.setAttribute('aria-pressed', 'false');
     }
     /**
      * `chooseNext(current)` per LOOPSPEC §E: successor in the live
@@ -1434,7 +1363,7 @@ export class OrbitCalque {
         const inputW = 140;
         this.nameInput.style.display = '';
         this.nameInput.style.left = `${Math.round(px - inputW / 2)}px`;
-        this.nameInput.style.top = `${Math.round(py + DISK_RADIUS_PX + 8)}px`;
+        this.nameInput.style.top = `${Math.round(py + CAP_RADIUS + 6)}px`;
         this.nameInput.style.width = `${inputW}px`;
         this.nameInput.value = preset.name ?? '';
         this.nameInput.placeholder = 'Preset name (empty to clear)';
@@ -1509,7 +1438,14 @@ function computeBounds(points) {
         maxY: cy + span / 2,
     };
 }
-const THUMB_WIDTH_PX = 12;
+/** A slider in its drawing: the slot and the graduations are in the stylesheet. */
+function fader(slider) {
+    const element = document.createElement('span');
+    element.className = 'orbit-fader';
+    element.append(document.createElement('i'), slider);
+    return element;
+}
+const THUMB_WIDTH_PX = 30;
 /**
  * Toggle an `is-active` class on the value label whenever the slider is
  * being dragged or focused, AND keep its `left` style synced to the
@@ -1575,29 +1511,16 @@ function valueToLogSlider(v, min, max) {
 function formatMs(ms) {
     return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
 }
-function roundRect(ctx, x, y, w, h, r) {
-    const rr = Math.min(r, w / 2, h / 2);
-    ctx.beginPath();
-    ctx.moveTo(x + rr, y);
-    ctx.lineTo(x + w - rr, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
-    ctx.lineTo(x + w, y + h - rr);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
-    ctx.lineTo(x + rr, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
-    ctx.lineTo(x, y + rr);
-    ctx.quadraticCurveTo(x, y, x + rr, y);
-    ctx.closePath();
-}
 function makeProjToCanvas(b, w, h, zoom = 1, viewport = null) {
     const innerW = Math.max(1, w - 2 * MARGIN_PX);
     const innerH = Math.max(1, h - 2 * MARGIN_PX);
-    const spanX = b.maxX - b.minX || 1;
-    const spanY = b.maxY - b.minY || 1;
-    const baseScale = Math.min(innerW / spanX, innerH / spanY);
-    const scale = baseScale * Math.max(0.01, zoom);
     const cx = viewport ? viewport[0] : (b.minX + b.maxX) / 2;
     const cy = viewport ? viewport[1] : (b.minY + b.maxY) / 2;
+    // At 100 % everything is seen, wherever the viewport is centred.
+    const spanX = 2 * Math.max(b.maxX - cx, cx - b.minX) || 1;
+    const spanY = 2 * Math.max(b.maxY - cy, cy - b.minY) || 1;
+    const baseScale = Math.min(innerW / spanX, innerH / spanY);
+    const scale = baseScale * Math.max(0.01, zoom);
     const cw = w / 2;
     const ch = h / 2;
     return {
@@ -1607,4 +1530,3 @@ function makeProjToCanvas(b, w, h, zoom = 1, viewport = null) {
         invY(y) { return (y - ch) / scale + cy; },
     };
 }
-//# sourceMappingURL=orbit-calque.js.map

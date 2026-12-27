@@ -18,4 +18,3 @@ export declare function computeUIHashSync(rawUI: unknown): string;
  * Canonical config hash: SHA-256 of the sorted [path, value] pairs.
  */
 export declare function computeConfigHashSync(configuration: Readonly<Record<string, number>>): string;
-//# sourceMappingURL=orbit-hash.d.ts.map

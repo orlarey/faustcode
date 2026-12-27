@@ -62,6 +62,9 @@ export declare class FaustOrbitUI extends FaustUICore {
     private disabledPaths;
     private controlOrder;
     private paramValues;
+    private gridOrigin;
+    private initialOuterRadius;
+    private hoverMode;
     private pointer;
     private resizeObserver;
     private rafId;
@@ -72,8 +75,6 @@ export declare class FaustOrbitUI extends FaustUICore {
     private renderScale;
     private renderOffsetX;
     private renderOffsetY;
-    private gridOrigin;
-    private initialOuterRadius;
     private hoverHint;
     private tooltips;
     private state;
@@ -156,4 +157,3 @@ export declare class FaustOrbitUI extends FaustUICore {
     _warn(code: string, details: unknown): void;
 }
 export {};
-//# sourceMappingURL=faust-orbit-ui.d.ts.map

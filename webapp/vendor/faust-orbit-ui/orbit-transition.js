@@ -49,4 +49,3 @@ export function lerpCenter(start, target, alpha) {
         start[1] + (target[1] - start[1]) * alpha,
     ];
 }
-//# sourceMappingURL=orbit-transition.js.map

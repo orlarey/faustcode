@@ -50,4 +50,3 @@ export declare function projectConfig(configuration: Readonly<Record<string, num
  * as a numerical snap to avoid Infinity/Infinity = NaN.
  */
 export declare function shepardInterpolate(center: readonly [number, number], presets: ReadonlyArray<Preset>, presetPositions: ReadonlyArray<readonly [number, number]>, paramSpecs: ReadonlyArray<ParamSpec>, p?: number): Record<string, number>;
-//# sourceMappingURL=orbit-projection.d.ts.map

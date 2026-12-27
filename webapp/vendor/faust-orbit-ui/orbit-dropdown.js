@@ -145,4 +145,3 @@ function positionMenu(menu, opts) {
         menu.style.top = `${Math.round(opts.position.top)}px`;
     }
 }
-//# sourceMappingURL=orbit-dropdown.js.map

@@ -29,4 +29,3 @@ export declare class PresetPromotionTracker {
      */
     evaluate(uiHash: string, configuration: Readonly<Record<string, number>>, now?: number): PromotionResult;
 }
-//# sourceMappingURL=orbit-promotion.d.ts.map

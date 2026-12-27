@@ -267,4 +267,3 @@ export declare class OrbitUI {
     private installNarrowToolbarHandlers;
     private handleKeyDown;
 }
-//# sourceMappingURL=orbit-ui.d.ts.map

@@ -46,4 +46,3 @@ export declare function openDropdownMenu(opts: DropdownOptions): () => void;
  *  `select.value` and dispatches a `change` event so existing listeners
  *  fire. */
 export declare function enableCustomDropdown(select: HTMLSelectElement, itemsBuilder?: () => ReadonlyArray<DropdownItem>, mountRoot?: ParentNode): () => void;
-//# sourceMappingURL=orbit-dropdown.d.ts.map

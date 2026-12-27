@@ -6,4 +6,3 @@
  * and JSON-serialisable so the host can persist them however it likes.
  */
 export {};
-//# sourceMappingURL=orbit-types.js.map
