@@ -1935,10 +1935,6 @@ footer > * {
   max-height: 100%;
 }
 
-.faust-ui-group.faust-ui-vgroup.faust-ui-root {
-  margin: 0 !important;
-}
-
 .run-control {
   background: white;
   border: 1px solid #e0e0e0;

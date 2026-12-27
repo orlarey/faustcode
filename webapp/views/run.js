@@ -88,6 +88,7 @@ let compiledGenerator = null;
 let compiledGeneratorMode = 'mono';
 let compiledUI = null;
 let faustUIInstance = null;
+let retiredUIInstance = null; // still on screen until the new one takes its place
 let currentUiRoot = null;
 let controlsBg = null;
 let controlsContent = null;
@@ -1602,7 +1603,6 @@ function detachComputerMidiKeyboard() {
  * How: Updates Run view audio, MIDI, UI, and sync state for this step.
  */
 async function renderFaustUi(container, ui) {
-  ensureFaustUiCss();
   container.innerHTML = `
     <div class="regular-wrap">
       <div class="regular-header">
@@ -1636,7 +1636,7 @@ async function renderFaustUi(container, ui) {
   }
 
   try {
-    const { FaustUI } = await import('../vendor/faust-ui/index.js');
+    const { ModularUI } = await import('../vendor/faust-modular-ui/index.js');
     regularContent.innerHTML = '';
     const zoomWrap = document.createElement('div');
     zoomWrap.className = 'run-ui-zoom-wrap';
@@ -1651,12 +1651,8 @@ async function renderFaustUi(container, ui) {
     uiZoomStage = stage;
     currentUiRoot = uiRoot;
 
-    faustUIInstance = new FaustUI({
-      root: uiRoot,
-      ui,
-      listenWindowMessage: false,
-      listenWindowResize: true
-    });
+    retiredUIInstance = faustUIInstance;
+    faustUIInstance = new ModularUI({ root: uiRoot, ui });
 
     faustUIInstance.paramChangeByUI = (path, value) => {
       if (suppressUiParamChangeDepth > 0) return;
@@ -3600,20 +3596,9 @@ function finalizeControlsContainerSwap(container, keepBg, keepContent) {
     if (node === keepBg || node === keepContent) continue;
     node.remove();
   }
+  retiredUIInstance?.destroy();
+  retiredUIInstance = null;
 }
-/**
- * Purpose: Implement `ensureFaustUiCss` in the Run view.
- * How: Updates Run view audio, MIDI, UI, and sync state for this step.
- */
-function ensureFaustUiCss() {
-  if (document.getElementById('faust-ui-css')) return;
-  const link = document.createElement('link');
-  link.id = 'faust-ui-css';
-  link.rel = 'stylesheet';
-  link.href = './vendor/faust-ui/index.css';
-  document.head.appendChild(link);
-}
-
 /**
  * Purpose: Implement `sendSpectrumSnapshot` in the Run view.
  * How: Updates Run view audio, MIDI, UI, and sync state for this step.
@@ -3762,6 +3747,7 @@ export function dispose() {
   recordUi = null;
   compiledGenerator = null;
   compiledUI = null;
+  faustUIInstance?.destroy();
   faustUIInstance = null;
   emitRunStateFn = null;
   runActivityTick = 0;

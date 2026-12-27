@@ -39,9 +39,10 @@ don't have to fight Chrome's ES module cache while iterating.
     line numbers for multi-line selections)
   - **svg** — block diagram, clickable from the outer `process` down to
     every nested expression
-  - **run** — audio engine with the classic Faust UI on the left, an
-    orbit-style knob layout on the right, polyphony / MIDI selectors,
-    Rec, and an oscilloscope + spectrum analyser at the bottom
+  - **run** — audio engine with the controls on the left, as the front panel
+    of a hardware module (faust-modular-ui, 0.31.0), an orbit-style knob
+    layout on the right, polyphony / MIDI selectors, Rec, and an
+    oscilloscope + spectrum analyser at the bottom
 
   (The **signals** and **tasks** views, DOT graphs of the compiled program,
   were removed in 0.14.0: of little use to most users, and libfaust 2.88 to
