@@ -4,7 +4,7 @@
 // its diagrams drawn in PNG by the browser, then downloaded.
 
 import { getFaust } from './faust.js';
-import { injectLibsIntoFs, LIB_INCLUDE_ARG } from './lib-inject.js';
+import { injectLibsIntoFs, COMPILE_ARGS } from './lib-inject.js';
 import { libSessionsForCompile } from './files.js';
 import { installMathdocResources, loadMathdocResources, packMathdoc, rasterizeSvg, runMathdoc } from './mathdoc.js';
 
@@ -33,7 +33,7 @@ export async function exportMathdoc({ code, filename, lang, appVersion = '' }) {
   installMathdocResources(fs, texts);
   const libs = libSessionsForCompile();
   injectLibsIntoFs(fs, libs);
-  const doc = runMathdoc(compiler, { code, filename, lang, args: LIB_INCLUDE_ARG, libraries: libs.map((l) => l.filename) });
+  const doc = runMathdoc(compiler, { code, filename, lang, args: COMPILE_ARGS, libraries: libs.map((l) => l.filename) });
   const pack = await packMathdoc(doc, {
     rasterize: (svg) => rasterizeSvg(svg),
     lang,

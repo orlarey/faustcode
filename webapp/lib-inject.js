@@ -17,11 +17,15 @@
 // stock.
 //
 // IMPORTANT : every site that compiles a .dsp must (a) call
-// injectLibsIntoFs() before compile and (b) include LIB_INCLUDE_ARG in
+// injectLibsIntoFs() before compile and (b) include COMPILE_ARGS in
 // the args string passed to Faust.
 
 export const LIB_DIR = '/faustcode-libs';
-export const LIB_INCLUDE_ARG = `-I ${LIB_DIR}/`;
+//
+// "-nocert", as in faustmodular : the compiler (2.97) refuses a program whose
+// delays it cannot prove in range ; with this option it accepts them with a
+// warning, and holds the delays in range at run time.
+export const COMPILE_ARGS = `-nocert -I ${LIB_DIR}/`;
 
 /**
  * @param {string|undefined} filename
@@ -53,7 +57,7 @@ const _injected = new Set();
  * - Removes any previously-injected lib whose filename is no longer
  *   among the current `.lib` sessions.
  *
- * Callers MUST also append LIB_INCLUDE_ARG to the args string passed
+ * Callers MUST also append COMPILE_ARGS to the args string passed
  * to compile / generateAuxFiles, so Faust looks here before falling
  * back to the stock path.
  *

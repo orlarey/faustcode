@@ -38,7 +38,7 @@ import {
   drawSpectrumGrid
 } from './shared/run-scope-utils.js';
 import { aggregateMaxHold, buildSpectrumSummary as buildSpectrumSummaryShared } from '../spectrum.js';
-import { injectLibsIntoFs, LIB_INCLUDE_ARG } from '../lib-inject.js';
+import { injectLibsIntoFs, COMPILE_ARGS } from '../lib-inject.js';
 import { libSessionsForCompile } from '../files.js';
 import { getSession } from '../sessions.js';
 import { RunRecorder } from '../recorder.js';
@@ -1210,11 +1210,11 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
     throwIfStaleRender(isStale);
     const compiler = new FaustCompiler(new LibFaust(module));
     // Make every `.lib` session visible to the run-view compiler so a
-    // .dsp that imports a user lib finds it via LIB_INCLUDE_ARG below.
+    // .dsp that imports a user lib finds it via COMPILE_ARGS below.
     try { injectLibsIntoFs(compiler.fs(), libSessionsForCompile()); } catch {}
     const generator = voices > 0 ? new FaustPolyDspGenerator() : new FaustMonoDspGenerator();
     const generatorCompileStartedAt = performance.now();
-    const compiled = await generator.compile(compiler, 'dsp', code, `-ftz 2 ${LIB_INCLUDE_ARG}`);
+    const compiled = await generator.compile(compiler, 'dsp', code, `-ftz 2 ${COMPILE_ARGS}`);
     logRunPerf('compile:generatorCompile:done', generatorCompileStartedAt, `sha=${sha} mode=${modeKey} ok=${compiled ? 'true' : 'false'}`);
     throwIfStaleRender(isStale);
     if (!compiled) {

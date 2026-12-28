@@ -311,14 +311,14 @@ function downloadBytes(filename, bytes) {
  * onProgress('compiler' | 'compiled' | 'installing') : where it is.
  */
 export async function buildPwaOptions({ code, filename, voices = 0, appVersion = '', libraries, onProgress = () => {} }) {
-  const [{ getFaust }, { injectLibsIntoFs, LIB_INCLUDE_ARG }] = await Promise.all([import('./faust.js'), import('./lib-inject.js')]);
+  const [{ getFaust }, { injectLibsIntoFs, COMPILE_ARGS }] = await Promise.all([import('./faust.js'), import('./lib-inject.js')]);
   const libs = libraries ?? (await import('./files.js')).libSessionsForCompile();
   const [faust, loaded] = await Promise.all([getFaust(), loadTemplates()]);
   onProgress('compiler');
   injectLibsIntoFs(faust.compiler.fs(), libs);
   const name = pwaName(filename);
   const n = Math.max(0, Math.floor(voices) || 0);
-  const dsp = await compilePwaDsp(faust, { code, name, voices: n, args: `-ftz 2 ${LIB_INCLUDE_ARG}` });
+  const dsp = await compilePwaDsp(faust, { code, name, voices: n, args: `-ftz 2 ${COMPILE_ARGS}` });
   onProgress('compiled');
   const { faustwasm, ...templates } = loaded;
   const hasEffect = n > 0 && !!dsp.effectModule;

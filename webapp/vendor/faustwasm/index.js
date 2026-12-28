@@ -7,6 +7,16 @@ var __privateAdd = (obj, member, value) => member.has(obj) ? __typeError("Cannot
 var __privateSet = (obj, member, value, setter) => (__accessCheck(obj, member, "write to private field"), setter ? setter.call(obj, value) : member.set(obj, value), value);
 
 // src/instantiateFaustModuleFromFile.ts
+var nodeBuiltin = async (name) => {
+  const nodeProcess = globalThis.process;
+  if (typeof (nodeProcess == null ? void 0 : nodeProcess.getBuiltinModule) === "function")
+    return nodeProcess.getBuiltinModule(name);
+  return import(
+    /* @vite-ignore */
+    /* webpackIgnore: true */
+    name
+  );
+};
 var instantiateFaustModuleFromFile = async (jsFile, dataFile = jsFile.replace(/c?js$/, "data"), wasmFile = jsFile.replace(/c?js$/, "wasm")) => {
   var _a, _b;
   let FaustModule;
@@ -28,8 +38,8 @@ export default ${(_a = jsCode.match(jsCodeHead)) == null ? void 0 : _a[1]};
     dataBinary = await (await fetch(dataFile)).arrayBuffer();
     wasmBinary = await (await fetch(wasmFile)).arrayBuffer();
   } else {
-    const { promises: fs } = await import("fs");
-    const { pathToFileURL } = await import("url");
+    const { promises: fs } = await nodeBuiltin("fs");
+    const { pathToFileURL } = await nodeBuiltin("url");
     let jsCode = await fs.readFile(jsFile, { encoding: "utf-8" });
     jsCode = `
 import process from "process";
@@ -136,6 +146,13 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
     constructor(options) {
       super(options);
       this.paramValuesCache = {};
+      /**
+       * Set while the DSP applies a write that came from the node -- a
+       * `param` message or an `AudioParam` -- so that its `in-param` echo
+       * can say so. Writes made here on their own (a sensor mapping, a
+       * MIDI controller) are the ones the node cannot know about.
+       */
+      this.fNodeWrite = false;
       /**
        * Port messages waiting for the block they were timestamped for.
        *
@@ -543,7 +560,9 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
       }
     }
     setParamValue(path, value) {
+      this.fNodeWrite = true;
       this.fDSPCode.setParamValue(path, value);
+      this.fNodeWrite = false;
       this.paramValuesCache[path] = value;
     }
     midiMessage(data) {
@@ -590,7 +609,12 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
         (path, value) => this.port.postMessage({ path, value, type: "out-param" })
       );
       this.fDSPCode.setInputParamHandler(
-        (path, value) => this.port.postMessage({ path, value, type: "in-param" })
+        (path, value) => this.port.postMessage({
+          path,
+          value,
+          type: "in-param",
+          fromNode: this.fNodeWrite
+        })
       );
       this.fDSPCode.start();
     }
@@ -616,7 +640,8 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
         mixerModule,
         voices,
         effectFactory,
-        sampleSize
+        sampleSize,
+        stopLevel
       } = options.processorOptions;
       const instance = FaustWasmInstantiator2.createSyncPolyDSPInstance(
         voiceFactory,
@@ -633,7 +658,8 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
         sampleRate,
         sampleSize,
         128,
-        soundfiles
+        soundfiles,
+        stopLevel
       );
       this.port.addEventListener("message", this.handleMessageAux);
       this.port.start();
@@ -641,7 +667,12 @@ var getFaustAudioWorkletProcessor = (dependencies, faustData, register = true) =
         (path, value) => this.port.postMessage({ path, value, type: "out-param" })
       );
       this.fDSPCode.setInputParamHandler(
-        (path, value) => this.port.postMessage({ path, value, type: "in-param" })
+        (path, value) => this.port.postMessage({
+          path,
+          value,
+          type: "in-param",
+          fromNode: this.fNodeWrite
+        })
       );
       this.fDSPCode.setActiveVoicesHandler(
         (count) => this.port.postMessage({ value: count, type: "active-voices" })
@@ -1922,6 +1953,10 @@ var FaustDspInstance = class {
   instanceResetUserInterface($dsp) {
     this.fExports.instanceResetUserInterface($dsp);
   }
+  prepare($dsp, index, $coefficients, $data) {
+    var _a, _b, _c;
+    return (_c = (_b = (_a = this.fExports).prepare) == null ? void 0 : _b.call(_a, $dsp, index, $coefficients, $data)) != null ? _c : 0;
+  }
   setParamValue($dsp, index, value) {
     this.fExports.setParamValue($dsp, index, value);
   }
@@ -2216,6 +2251,60 @@ var FaustWasmInstantiator = class {
   }
 };
 var FaustWasmInstantiator_default = FaustWasmInstantiator;
+
+// src/ConvolveResponses.ts
+function resample(x, from, to) {
+  if (from === to || x.length === 0) return x;
+  const ratio = to / from;
+  const fc = Math.min(1, ratio) * 0.97;
+  const half = 32 / fc;
+  const beta = 8.6;
+  const bessel = (v) => {
+    let sum = 1;
+    let term = 1;
+    for (let k = 1; k < 64; k++) {
+      term *= v / (2 * k) * (v / (2 * k));
+      sum += term;
+      if (term < 1e-17 * sum) break;
+    }
+    return sum;
+  };
+  const i0beta = bessel(beta);
+  const y = new Float32Array(Math.ceil(x.length * ratio));
+  for (let n = 0; n < y.length; n++) {
+    const t = n / ratio;
+    const k0 = Math.max(0, Math.ceil(t - half));
+    const k1 = Math.min(x.length - 1, Math.floor(t + half));
+    let sum = 0;
+    for (let k = k0; k <= k1; k++) {
+      const arg = Math.PI * fc * (t - k);
+      const r = (t - k) / half;
+      if (Math.abs(r) >= 1) continue;
+      sum += x[k] * (arg === 0 ? 1 : Math.sin(arg) / arg) * bessel(beta * Math.sqrt(1 - r * r)) / i0beta;
+    }
+    y[n] = sum * fc;
+  }
+  return y;
+}
+function convolveCoefficients(sound, channels, length, rate) {
+  const coefficients = new Float64Array(channels * length);
+  if (!sound || sound.audioBuffer.length === 0) return coefficients;
+  const scale = sound.sampleRate / rate;
+  const fade = Math.max(1, Math.min(length, Math.floor(rate / 1e3)));
+  const resampled = sound.audioBuffer.map(
+    (channel) => resample(channel, sound.sampleRate, rate)
+  );
+  for (let c = 0; c < channels; c++) {
+    const h = resampled[c % resampled.length];
+    const count = Math.min(h.length, length);
+    for (let k = 0; k < count; k++) {
+      const late = k - (length - fade);
+      const gain = h.length > length && late >= 0 ? 0.5 * (1 + Math.cos(Math.PI * (late + 1) / fade)) : 1;
+      coefficients[c * length + k] = h[k] * scale * gain;
+    }
+  }
+  return coefficients;
+}
 
 // src/FaustSensors.ts
 var FaustSensors = class _FaustSensors {
@@ -2639,6 +2728,9 @@ var FaustSensors = class _FaustSensors {
 };
 
 // src/FaustWebAudioDsp.ts
+function debugLog(...args) {
+  if (FaustBaseWebAudioDsp.gDebug) console.log(...args);
+}
 var WasmAllocator = class {
   constructor(memory, offset) {
     this.memory = memory;
@@ -2660,7 +2752,7 @@ var WasmAllocator = class {
       const neededPages = Math.ceil(
         (newOffset - totalMemoryBytes) / 65536
       );
-      console.log(`GROW: ${neededPages} pages`);
+      debugLog(`GROW: ${neededPages} pages`);
       this.memory.grow(neededPages);
     }
     this.allocatedBytes = newOffset;
@@ -2735,7 +2827,7 @@ var Soundfile = class _Soundfile {
     this.fIntSize = this.fSampleSize;
     this.fPtrSize = 4;
     this.fAllocator = allocator;
-    console.log(
+    debugLog(
       `Soundfile constructor: curChan: ${curChan}, length: ${length}, totalParts: ${totalParts}`
     );
     this.fPtr = allocator.alloc(4 * this.fPtrSize + 3 * 4);
@@ -2759,12 +2851,12 @@ var Soundfile = class _Soundfile {
     HEAP32[this.fPtr + 4 * this.fPtrSize + 8 >> 2] = this.fSampleSize === 8 ? 1 : 0;
     for (let chan = 0; chan < curChan; chan++) {
       const buffer = HEAP32[(this.fBuffers >> 2) + chan];
-      console.log(`allocBuffers AFTER: ${chan} - ${buffer}`);
+      debugLog(`allocBuffers AFTER: ${chan} - ${buffer}`);
     }
   }
   allocBuffers(curChan, length) {
     const buffers = this.fAllocator.alloc(curChan * this.fPtrSize);
-    console.log(`allocBuffers buffers: ${buffers}`);
+    debugLog(`allocBuffers buffers: ${buffers}`);
     for (let chan = 0; chan < curChan; chan++) {
       const buffer = this.fAllocator.alloc(
         length * this.fSampleSize
@@ -2790,7 +2882,7 @@ var Soundfile = class _Soundfile {
       );
       HEAP64[(this.fOffset >> Math.log2(this.fIntSize)) + part] = BigInt(offset);
     }
-    console.log(
+    debugLog(
       `copyToOut: part: ${part}, maxChannels: ${maxChannels}, offset: ${offset}, buffer: ${audioData}`
     );
     if (this.fSampleSize === 8) {
@@ -2807,7 +2899,7 @@ var Soundfile = class _Soundfile {
       const output = HEAP32[(this.fBuffers >> 2) + chan];
       const begin = output + offset * this.fSampleSize >> Math.log2(this.fSampleSize);
       const end = output + (offset + input.length) * this.fSampleSize >> Math.log2(this.fSampleSize);
-      console.log(
+      debugLog(
         `copyToOutReal32 begin: ${begin}, end: ${end}, delta: ${end - begin}`
       );
       const outputReal = HEAPF.subarray(
@@ -2827,7 +2919,7 @@ var Soundfile = class _Soundfile {
       const output = HEAP32[(this.fBuffers >> 2) + chan];
       const begin = output + offset * this.fSampleSize >> Math.log2(this.fSampleSize);
       const end = output + (offset + input.length) * this.fSampleSize >> Math.log2(this.fSampleSize);
-      console.log(
+      debugLog(
         `copyToOutReal64 begin: ${begin}, end: ${end}, delta: ${end - begin}`
       );
       const outputReal = HEAPF.subarray(
@@ -2891,7 +2983,7 @@ var Soundfile = class _Soundfile {
     return this.fAllocator.getFloat64Array();
   }
 };
-var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
+var _FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
   constructor(sampleSize, bufferSize, soundfiles) {
     this.fOutputHandler = null;
     this.fInputHandler = null;
@@ -2913,6 +3005,8 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
     // Soundfile handling
     this.fSoundfiles = [];
     this.fSoundfileBuffers = {};
+    // Responses of the convolutions
+    this.fConvolves = [];
     /**
      * Block-start address of every wasm audio channel, plus the heap view
      * holding the pointer tables.
@@ -2938,6 +3032,7 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
     /** Paths already complained about, so the warning is not repeated. */
     this.fUnknownPaths = /* @__PURE__ */ new Set();
     this.fUICallback = (item) => {
+      var _a, _b, _c;
       if (item.type === "hbargraph" || item.type === "vbargraph") {
         const registerPath = (alias) => {
           if (this.fPathTable[alias] === void 0) {
@@ -2960,8 +3055,9 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
         registerPath(item.label);
         this.fDescriptor.push(item);
         if (!item.meta) return;
+        const min = (_a = item.min) != null ? _a : 0;
+        const max = (_b = item.max) != null ? _b : 1;
         item.meta.forEach((meta) => {
-          var _a, _b, _c, _d, _e, _f;
           const { midi, acc, gyr } = meta;
           if (midi) {
             const strMidi = midi.trim();
@@ -2971,15 +3067,15 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
                 this.fPitchwheelLabel.push({
                   path: item.address,
                   chan: parseInt(matched[1]),
-                  min: item.min,
-                  max: item.max
+                  min,
+                  max
                 });
               } else {
                 this.fPitchwheelLabel.push({
                   path: item.address,
                   chan: 0,
-                  min: item.min,
-                  max: item.max
+                  min,
+                  max
                 });
               }
             } else {
@@ -2998,15 +3094,15 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
                 this.fCtrlLabel[parseInt(matched2[1])].push({
                   path: item.address,
                   chan: parseInt(matched2[2]),
-                  min: item.min,
-                  max: item.max
+                  min,
+                  max
                 });
               } else if (matched1) {
                 this.fCtrlLabel[parseInt(matched1[1])].push({
                   path: item.address,
                   chan: 0,
-                  min: item.min,
-                  max: item.max
+                  min,
+                  max
                 });
               } else if (matchedKey) {
                 const note = parseInt(matchedKey[1]);
@@ -3014,8 +3110,8 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
                 this.fMidiKeyLabel[note].push({
                   path: item.address,
                   chan: channel,
-                  min: (_a = item.min) != null ? _a : 0,
-                  max: (_b = item.max) != null ? _b : 1
+                  min,
+                  max
                 });
               } else if (matchedKeyOn) {
                 const note = parseInt(matchedKeyOn[1]);
@@ -3023,8 +3119,8 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
                 this.fMidiKeyOnLabel[note].push({
                   path: item.address,
                   chan: channel,
-                  min: (_c = item.min) != null ? _c : 0,
-                  max: (_d = item.max) != null ? _d : 1
+                  min,
+                  max
                 });
               } else if (matchedKeyOff) {
                 const note = parseInt(matchedKeyOff[1]);
@@ -3032,8 +3128,8 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
                 this.fMidiKeyOffLabel[note].push({
                   path: item.address,
                   chan: channel,
-                  min: (_e = item.min) != null ? _e : 0,
-                  max: (_f = item.max) != null ? _f : 1
+                  min,
+                  max
                 });
               }
             }
@@ -3073,6 +3169,19 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
           url: item.url,
           index: item.index,
           basePtr: -1
+        });
+      } else if (item.type === "convolve") {
+        const ratio = (_c = item.meta) == null ? void 0 : _c.find((meta) => meta.clock_ratio);
+        this.fConvolves.push({
+          paths: [item.address, item.shortname, item.label],
+          files: _FaustBaseWebAudioDsp.splitSoundfileNames(item.url),
+          channels: item.channels,
+          length: item.length,
+          dataBytes: item.data_bytes,
+          index: item.index,
+          ratio: ratio ? Number(ratio.clock_ratio) : 1,
+          data: 0,
+          current: 0
         });
       }
     };
@@ -3116,23 +3225,23 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
    * With no events the block is one slice, which is what every caller that
    * passes no events gets.
    */
-  renderBlock(events, render) {
+  renderBlock(events, render, frames = this.fBufferSize) {
     if (!events || events.length === 0) {
-      render(0, this.fBufferSize);
+      if (frames > 0) render(0, frames);
       return;
     }
     let frame = 0;
     for (let i = 0; i < events.length; i++) {
       const event = events[i];
-      const at = Math.min(Math.max(event.frame, 0), this.fBufferSize);
+      const at = Math.min(Math.max(event.frame, 0), frames);
       if (at > frame) {
         render(frame, at - frame);
         frame = at;
       }
       event.apply();
     }
-    if (frame < this.fBufferSize) {
-      render(frame, this.fBufferSize - frame);
+    if (frame < frames) {
+      render(frame, frames - frame);
     }
   }
   /**
@@ -3156,6 +3265,13 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
    * Each slice sets this before rendering, so nothing outside `compute`
    * depends on where the previous slice left the tables.
    */
+  /** Point the input channel table alone at frame `offset` of the block. */
+  setInputOffset(offset) {
+    const bytes = offset * this.fSampleSize;
+    for (let chan = 0; chan < this.fInBase.length; chan++) {
+      this.fHEAP32[(this.fAudioInputs >> 2) + chan] = this.fInBase[chan] + bytes;
+    }
+  }
   setBufferOffset(offset) {
     const bytes = offset * this.fSampleSize;
     for (let chan = 0; chan < this.fInBase.length; chan++) {
@@ -3299,13 +3415,13 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
    * @param url : the url of the soundfile
    */
   loadSoundfile(allocator, baseDSP, name, url) {
-    console.log(`Soundfile ${name} paths: ${url}`);
+    debugLog(`Soundfile ${name} paths: ${url}`);
     const soundfileIds = _FaustBaseWebAudioDsp.splitSoundfileNames(url);
     const item = this.fSoundfiles.find((item2) => item2.url === url);
     if (!item) throw new Error(`Soundfile with ${url} cannot be found !}`);
     if (item.basePtr !== -1) {
       const HEAP32 = allocator.getInt32Array();
-      console.log(
+      debugLog(
         `Soundfile CACHE ${url}} : ${name} loaded at ${item.basePtr} in wasm memory with index ${item.index}`
       );
       HEAP32[baseDSP + item.index >> 2] = item.basePtr;
@@ -3318,7 +3434,7 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
       if (soundfile) {
         const HEAP32 = soundfile.getHEAP32();
         item.basePtr = soundfile.getPtr();
-        console.log(
+        debugLog(
           `Soundfile ${name} loaded at ${item.basePtr} in wasm memory with index ${item.index}`
         );
         HEAP32[baseDSP + item.index >> 2] = item.basePtr;
@@ -3387,6 +3503,65 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
       this.loadSoundfile(allocator, baseDSP, name, url);
     }
   }
+  /**
+   * Prepare the responses of the convolutions, once: every voice reads the same ones.
+   *
+   * @param items : the convolutions of a program
+   * @param allocator : the wasm memory allocator
+   * @param memory : the wasm memory
+   * @param api : the instance that prepares them
+   * @param sampleRate : the rate of the context
+   */
+  prepareConvolves(items, allocator, memory, api, sampleRate) {
+    for (const item of items) {
+      const { channels, length, dataBytes, files } = item;
+      const coefficients = allocator.alloc(8 * channels * length);
+      const block = allocator.alloc(dataBytes * files.length + 56);
+      item.data = block + 63 & ~63;
+      files.forEach((file, response) => {
+        var _a, _b;
+        new Float64Array(
+          memory.buffer,
+          coefficients,
+          channels * length
+        ).set(
+          convolveCoefficients(
+            (_a = this.fSoundfileBuffers) == null ? void 0 : _a[file],
+            channels,
+            length,
+            sampleRate * item.ratio
+          )
+        );
+        const done = (_b = api.prepare) == null ? void 0 : _b.call(
+          api,
+          0,
+          item.index,
+          coefficients,
+          item.data + response * dataBytes
+        );
+        if (!done)
+          throw new Error(`Response ${file} cannot be prepared !`);
+      });
+    }
+  }
+  /**
+   * Give the responses to a DSP: `init` leaves its convolutions without any.
+   *
+   * @param items : the convolutions of its program
+   * @param memory : the wasm memory
+   * @param baseDSP : the DSP struct (either a monophonic DSP or a polyphonic voice) in the wasm memory
+   */
+  installConvolves(items, memory, baseDSP) {
+    if (items.length === 0) return;
+    const HEAP32 = new Int32Array(memory.buffer);
+    for (const { index, data, files, current } of items) {
+      HEAP32.set([current, files.length, data], baseDSP + index >> 2);
+    }
+  }
+  /** The convolution that a path names */
+  findConvolve(path) {
+    return this.fConvolves.find((item) => item.paths.includes(path));
+  }
   updateOutputs() {
     if (this.fOutputsItems.length > 0 && this.fOutputHandler && this.fOutputsTimer-- === 0) {
       this.fOutputsTimer = 5;
@@ -3406,8 +3581,33 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
       );
     }
   }
-  compute(input, output) {
+  compute(input, output, events, count) {
     return false;
+  }
+  /**
+   * Grow `memory` so that it holds at least `end` bytes.
+   *
+   * The audio buffers are laid out after the DSP structure, in a memory
+   * that the instance was given for the DSP, or for a buffer of 8192 frames
+   * when it holds soundfiles: a larger buffer ran off its end ("memory
+   * access out of bounds" at the first `compute`, for a block of 16384).
+   */
+  static growMemoryTo(memory, end) {
+    const have = memory.buffer.byteLength;
+    if (end > have) memory.grow(Math.ceil((end - have) / 65536));
+  }
+  /**
+   * The frames a `compute` renders: `count`, or the whole buffer.
+   *
+   * @throws RangeError when `count` is not a whole number in [0, buffer size]
+   */
+  blockFrames(count) {
+    if (count === void 0) return this.fBufferSize;
+    if (!Number.isInteger(count) || count < 0 || count > this.fBufferSize)
+      throw new RangeError(
+        `compute: count must be a whole number of frames in [0, ${this.fBufferSize}], not ${count}`
+      );
+    return count;
   }
   setOutputParamHandler(handler) {
     this.fOutputHandler = handler;
@@ -3730,6 +3930,14 @@ var FaustBaseWebAudioDsp = class _FaustBaseWebAudioDsp {
     this.fPlotHandler = null;
   }
 };
+/**
+ * Print the diagnostics of the soundfile loader and of the voice
+ * allocator (steals, a `keyOff` without a playing note) on `console.log`.
+ * Off by default, as poly-dsp.h prints them only when compiled with
+ * `POLY_DSP_DEBUG`.
+ */
+_FaustBaseWebAudioDsp.gDebug = false;
+var FaustBaseWebAudioDsp = _FaustBaseWebAudioDsp;
 var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
   constructor(instance, sampleRate, sampleSize, bufferSize, soundfiles) {
     super(sampleSize, bufferSize, soundfiles);
@@ -3764,9 +3972,32 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
       );
       this.initSoundfileMemory(allocator, this.fDSP);
     }
+    if (this.fConvolves.length > 0) {
+      const allocator = new WasmAllocator(
+        this.fInstance.memory,
+        this.fSoundfiles.length > 0 ? this.fInstance.memory.buffer.byteLength : this.fEndMemory
+      );
+      this.prepareConvolves(
+        this.fConvolves,
+        allocator,
+        this.fInstance.memory,
+        this.fInstance.api,
+        sampleRate
+      );
+      this.installConvolves(
+        this.fConvolves,
+        this.fInstance.memory,
+        this.fDSP
+      );
+    }
   }
   init() {
     this.fInstance.api.init(this.fDSP, this.fSampleRate);
+    this.installConvolves(
+      this.fConvolves,
+      this.fInstance.memory,
+      this.fDSP
+    );
   }
   instanceInit() {
     this.fInstance.api.instanceInit(this.fDSP, this.fSampleRate);
@@ -3788,6 +4019,7 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
     const $audioInputs = this.fAudioOutputs + this.getNumOutputs() * this.fPtrSize;
     const $audioOutputs = $audioInputs + this.getNumInputs() * this.fBufferSize * this.fSampleSize;
     const endMemory = $audioOutputs + this.getNumOutputs() * this.fBufferSize * this.fSampleSize;
+    FaustBaseWebAudioDsp.growMemoryTo(this.fInstance.memory, endMemory);
     const HEAP = this.fInstance.memory.buffer;
     const HEAP32 = new Int32Array(HEAP);
     const HEAPF = this.fSampleSize === 4 ? new Float32Array(HEAP) : new Float64Array(HEAP);
@@ -3841,8 +4073,9 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
         this.fDSP: ${this.fDSP}`;
   }
   // Public API
-  compute(input, output, events) {
+  compute(input, output, events, count) {
     if (this.fDestroyed) return false;
+    const frames = this.blockFrames(count);
     if (!this.fProcessing) {
       this.applyEvents(events);
       return true;
@@ -3869,8 +4102,8 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
         }
       }
     }
-    if (this.fComputeHandler) this.fComputeHandler(this.fBufferSize);
-    this.renderBlock(events, this.fRenderSlice);
+    if (this.fComputeHandler) this.fComputeHandler(frames);
+    this.renderBlock(events, this.fRenderSlice, frames);
     this.updateOutputs();
     this.clearNonFinite();
     let forPlot = this.fOutChannels;
@@ -3903,6 +4136,15 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
     return this.fInstance.api.getNumOutputs(this.fDSP);
   }
   setParamValue(path, value) {
+    const convolve = this.findConvolve(path);
+    if (convolve) {
+      convolve.current = Math.trunc(value);
+      return this.installConvolves(
+        this.fConvolves,
+        this.fInstance.memory,
+        this.fDSP
+      );
+    }
     const index = this.fPathTable[path];
     if (index === void 0) return this.warnUnknownPath(path, "ignored");
     if (this.fPlotHandler)
@@ -3911,6 +4153,8 @@ var FaustMonoWebAudioDsp = class extends FaustBaseWebAudioDsp {
     this.callInputParamHandler(path, this.getParamValue(path));
   }
   getParamValue(path) {
+    const convolve = this.findConvolve(path);
+    if (convolve) return convolve.current;
     const index = this.fPathTable[path];
     if (index === void 0) {
       this.warnUnknownPath(path, "returning 0");
@@ -4050,13 +4294,23 @@ var FaustWebAudioDspVoice = class _FaustWebAudioDspVoice {
       this.fCurNote = _FaustWebAudioDspVoice.kReleaseVoice;
     }
   }
-  computeLegato(bufferSize, $inputs, $outputZero, $outputsHalf) {
+  /**
+   * Render a stolen voice over a block: the note it loses on the first
+   * half, the next one on the second.
+   *
+   * @param toSecondHalf - called between the halves: the caller points the
+   * channel table at `$inputs` to the inputs of the second half, as
+   * `computeSlice(slice, count - slice, inputs, ...)` does in poly-dsp.h.
+   * Without it, both halves read the inputs from the start of the block.
+   */
+  computeLegato(bufferSize, $inputs, $outputZero, $outputsHalf, toSecondHalf) {
     const size = bufferSize >> 1;
     this.fGateLabel.forEach(
       (index) => this.fAPI.setParamValue(this.fDSP, index, 0)
     );
     this.fAPI.compute(this.fDSP, size, $inputs, $outputZero);
     this.keyOn(this.fNextNote, this.fNextVel);
+    toSecondHalf == null ? void 0 : toSecondHalf();
     this.fAPI.compute(this.fDSP, bufferSize - size, $inputs, $outputsHalf);
   }
   compute(bufferSize, $inputs, $outputs) {
@@ -4070,14 +4324,27 @@ var FaustWebAudioDspVoice = class _FaustWebAudioDspVoice {
   }
 };
 var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudioDsp {
-  constructor(instance, sampleRate, sampleSize, bufferSize, soundfiles) {
+  /**
+   * @param stopLevel - the level under which a released voice is freed, as a
+   * linear amplitude (10^(dB/20)). It is compared to the RMS level of the
+   * voice, measured on each block over all its output channels. Defaults to
+   * `FaustWebAudioDspVoice.VOICE_STOP_LEVEL` (-90 dB). The accepted range is
+   * ]0, 0.01], that is up to -40 dB included: any other value is rejected
+   * with a warning, and the default is used. Same as the `stoplevel` of
+   * `mydsp_poly` in the C++ poly-dsp.h.
+   */
+  constructor(instance, sampleRate, sampleSize, bufferSize, soundfiles, stopLevel = FaustWebAudioDspVoice.VOICE_STOP_LEVEL) {
     super(sampleSize, bufferSize, soundfiles);
+    /** The convolutions of the voices, the first ones of fConvolves; the others are those of the effect */
+    this.fVoiceConvolves = 0;
     this.fMixingBase = [];
     /** Voices whose crossfade this block already rendered in full. */
     this.fStolen = [];
     /** The count last given to `fActiveVoicesHandler`. */
     this.fActiveVoices = 0;
     this.fActiveVoicesHandler = null;
+    /** The level under which a released voice is freed (see the constructor). */
+    this.fStopLevel = FaustWebAudioDspVoice.VOICE_STOP_LEVEL;
     /**
      * Render one slice: every live voice into the sum, then the effect.
      *
@@ -4130,12 +4397,16 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     this.fDate = 0;
     this.fInstance = instance;
     this.fSampleRate = sampleRate;
+    if (typeof stopLevel === "number" && stopLevel > 0 && stopLevel <= 0.01)
+      this.fStopLevel = stopLevel;
+    else console.warn(`Invalid stop level ${stopLevel}, using default`);
     this.fJSONDsp = JSON.parse(this.fInstance.voiceJSON);
     this.fMidiChannel = FaustBaseWebAudioDsp.parseMidiChannel(
       this.fJSONDsp.meta
     );
     this.fJSONEffect = this.fInstance.effectAPI && this.fInstance.effectJSON ? JSON.parse(this.fInstance.effectJSON) : null;
     FaustBaseWebAudioDsp.parseUI(this.fJSONDsp.ui, this.fUICallback);
+    this.fVoiceConvolves = this.fConvolves.length;
     if (this.fJSONEffect)
       FaustBaseWebAudioDsp.parseUI(this.fJSONEffect.ui, this.fUICallback);
     this.fEndMemory = this.initMemory();
@@ -4162,6 +4433,29 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
         this.initSoundfileMemory(allocator, this.fJSONDsp.size * voice);
       }
     }
+    if (this.fConvolves.length > 0) {
+      const allocator = new WasmAllocator(
+        this.fInstance.memory,
+        this.fSoundfiles.length > 0 ? this.fInstance.memory.buffer.byteLength : this.fEndMemory
+      );
+      const { memory, voiceAPI, effectAPI } = this.fInstance;
+      this.prepareConvolves(
+        this.fConvolves.slice(0, this.fVoiceConvolves),
+        allocator,
+        memory,
+        voiceAPI,
+        sampleRate
+      );
+      if (effectAPI)
+        this.prepareConvolves(
+          this.fConvolves.slice(this.fVoiceConvolves),
+          allocator,
+          memory,
+          effectAPI,
+          sampleRate
+        );
+      this.installAllConvolves();
+    }
   }
   /**
    * Render the stolen voices, each across the whole block.
@@ -4177,34 +4471,36 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
    * long-release bass: 0, 0, 0, 0.1485, 0.2618 across the split).
    *
    * The fades have to be half a block -- 64 frames -- rather than half a
-   * slice, which late in the block would be a frame or two, or nothing at
+   * slice (half of `count` frames for a short last block), which late in the block would be a frame or two, or nothing at
    * all. So this runs before the slicing, and `fRenderSlice` skips these
    * voices.
    */
-  renderStolenVoices() {
+  renderStolenVoices(frames) {
     const stolen = this.fStolen;
     stolen.length = 0;
     this.fVoiceTable.forEach((voice) => {
       if (voice.fCurNote !== FaustWebAudioDspVoice.kLegatoVoice) return;
       stolen.push(voice);
       voice.computeLegato(
-        this.fBufferSize,
+        frames,
         this.fAudioInputs,
         this.fAudioMixing,
-        this.fAudioMixingHalf
+        this.fAudioMixingHalf,
+        () => this.setInputOffset(frames >> 1)
       );
+      this.setInputOffset(0);
       this.fInstance.mixerAPI.fadeOut(
-        this.fBufferSize >> 1,
+        frames >> 1,
         this.getNumOutputs(),
         this.fAudioMixing
       );
       this.fadeIn(
-        this.fBufferSize - (this.fBufferSize >> 1),
+        frames - (frames >> 1),
         this.getNumOutputs(),
         this.fAudioMixingHalf
       );
       voice.fLevel = this.fInstance.mixerAPI.mixCheckVoice(
-        this.fBufferSize,
+        frames,
         this.getNumOutputs(),
         this.fAudioMixing,
         this.fAudioOutputs
@@ -4233,7 +4529,8 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
    * `fAudioMixing` is where a voice renders before being summed into the
    * output, so it follows the slice. `fAudioMixingHalf` is the crossfade
    * split point, `count >> 1` frames in, matching `computeLegato`. Only
-   * `renderStolenVoices` uses it, and always with the whole block.
+   * `renderStolenVoices` uses it, and always with the whole block (the
+   * frames `compute` renders).
    */
   setMixingOffset(offset, count) {
     const bytes = offset * this.fSampleSize;
@@ -4243,10 +4540,22 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
       this.fHEAP32[(this.fAudioMixingHalf >> 2) + chan] = this.fMixingBase[chan] + half;
     }
   }
+  installAllConvolves() {
+    const { memory, voices } = this.fInstance;
+    const items = this.fConvolves.slice(0, this.fVoiceConvolves);
+    for (let voice = 0; voice < voices; voice++)
+      this.installConvolves(items, memory, this.fJSONDsp.size * voice);
+    this.installConvolves(
+      this.fConvolves.slice(this.fVoiceConvolves),
+      memory,
+      this.fEffect
+    );
+  }
   init() {
     this.fVoiceTable.forEach((voice) => voice.init(this.fSampleRate));
     if (this.fInstance.effectAPI)
       this.fInstance.effectAPI.init(this.fEffect, this.fSampleRate);
+    this.installAllConvolves();
   }
   instanceInit() {
     this.fVoiceTable.forEach((voice) => voice.instanceInit());
@@ -4285,6 +4594,7 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     const $audioOutputs = $audioInputs + this.getNumInputs() * this.fBufferSize * this.fSampleSize;
     const $audioMixing = $audioOutputs + this.getNumOutputs() * this.fBufferSize * this.fSampleSize;
     const endMemory = $audioMixing + this.getNumOutputs() * this.fBufferSize * this.fSampleSize;
+    FaustBaseWebAudioDsp.growMemoryTo(this.fInstance.memory, endMemory);
     const HEAP = this.fInstance.memory.buffer;
     const HEAP32 = new Int32Array(HEAP);
     const HEAPF = this.fSampleSize === 4 ? new Float32Array(HEAP) : new Float64Array(HEAP);
@@ -4391,7 +4701,7 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
       }
     }
     if (oldestDateRelease !== Number.MAX_VALUE) {
-      console.log(
+      debugLog(
         `Steal release voice : voice_date = ${this.fVoiceTable[voiceRelease].fDate} voice = ${voiceRelease}`
       );
       return this.allocVoice(
@@ -4400,7 +4710,7 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
       );
     }
     if (oldestDatePlaying !== Number.MAX_VALUE) {
-      console.log(
+      debugLog(
         `Steal playing voice : voice_date = ${this.fVoiceTable[voicePlaying].fDate} voice = ${voicePlaying}`
       );
       return this.allocVoice(
@@ -4411,8 +4721,9 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     return FaustWebAudioDspVoice.kNoVoice;
   }
   // Public API
-  compute(input, output, events) {
+  compute(input, output, events, count) {
     if (this.fDestroyed) return false;
+    const frames = this.blockFrames(count);
     if (this.fFirstCall) {
       this.initMemory();
       this.fFirstCall = false;
@@ -4435,19 +4746,19 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
         dspInput.set(input[chan]);
       }
     }
-    if (this.fComputeHandler) this.fComputeHandler(this.fBufferSize);
+    if (this.fComputeHandler) this.fComputeHandler(frames);
     this.setBufferOffset(0);
-    this.setMixingOffset(0, this.fBufferSize);
+    this.setMixingOffset(0, frames);
     this.fInstance.mixerAPI.clearOutput(
-      this.fBufferSize,
+      frames,
       this.getNumOutputs(),
       this.fAudioOutputs
     );
     this.fVoiceTable.forEach((voice) => voice.fLevel = 0);
-    this.renderStolenVoices();
-    this.renderBlock(events, this.fRenderSlice);
+    this.renderStolenVoices(frames);
+    this.renderBlock(events, this.fRenderSlice, frames);
     this.fVoiceTable.forEach((voice) => {
-      if (voice.fCurNote === FaustWebAudioDspVoice.kReleaseVoice && voice.fLevel < FaustWebAudioDspVoice.VOICE_STOP_LEVEL) {
+      if (voice.fCurNote === FaustWebAudioDspVoice.kReleaseVoice && voice.fLevel < this.fStopLevel) {
         voice.fCurNote = FaustWebAudioDspVoice.kFreeVoice;
       }
     });
@@ -4495,6 +4806,11 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     }
   }
   setParamValue(path, value) {
+    const convolve = this.findConvolve(path);
+    if (convolve) {
+      convolve.current = Math.trunc(value);
+      return this.installAllConvolves();
+    }
     const index = this.fPathTable[path];
     if (index === void 0) return this.warnUnknownPath(path, "ignored");
     if (this.fPlotHandler)
@@ -4509,6 +4825,8 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     this.callInputParamHandler(path, this.getParamValue(path));
   }
   getParamValue(path) {
+    const convolve = this.findConvolve(path);
+    if (convolve) return convolve.current;
     const index = this.fPathTable[path];
     if (index === void 0) {
       this.warnUnknownPath(path, "returning 0");
@@ -4615,7 +4933,7 @@ var FaustPolyWebAudioDsp = class _FaustPolyWebAudioDsp extends FaustBaseWebAudio
     if (voice !== FaustWebAudioDspVoice.kNoVoice) {
       this.fVoiceTable[voice].keyOff();
     } else {
-      console.log("Playing pitch = %d not found\n", pitch);
+      debugLog("Playing pitch = %d not found\n", pitch);
     }
   }
   allNotesOff(hard = true) {
@@ -4820,15 +5138,108 @@ var FaustOfflineProcessor = class {
   }
   stopSensors() {
   }
-  /**
-   * Render frames in an array.
-   *
-   * @param inputs - input signal
-   * @param length - the number of frames to render (default: bufferSize)
-   * @param onUpdate - a callback after each buffer calculated, with an argument "current sample"
-   * @return an array of Float32Array with the rendered frames
-   */
   render(inputs = [], length = this.fBufferSize, onUpdate) {
+    if (onUpdate !== null && typeof onUpdate === "object") {
+      return this.renderTimed(inputs != null ? inputs : [], length, onUpdate);
+    }
+    return this.renderFloat(
+      inputs != null ? inputs : [],
+      length,
+      onUpdate
+    );
+  }
+  /** Whether the DSP computes in double: its frames are then `Float64Array`s. */
+  get isDouble() {
+    var _a, _b;
+    const options = (_b = (_a = this.fDSPCode.getMeta()) == null ? void 0 : _a.compile_options) != null ? _b : "";
+    return /(^|\s)-double(\s|$)/.test(options);
+  }
+  /**
+   * The timed render: blocks of the buffer size, each cut at its events,
+   * in the precision of the DSP.
+   */
+  renderTimed(inputs, length, options) {
+    var _a, _b;
+    if (!Number.isInteger(length) || length < 0)
+      throw new RangeError(
+        `render: length must be a whole number of frames, not ${length}`
+      );
+    const Sample = this.isDouble ? Float64Array : Float32Array;
+    const numInputs = this.fDSPCode.getNumInputs();
+    const numOutputs = this.fDSPCode.getNumOutputs();
+    const size = this.fBufferSize;
+    const outputs = Array.from(
+      { length: numOutputs },
+      () => new Sample(length)
+    );
+    const blockIn = Array.from(
+      { length: numInputs },
+      () => new Sample(size)
+    );
+    const blockOut = Array.from(
+      { length: numOutputs },
+      () => new Sample(size)
+    );
+    const events = this.timedEvents((_a = options.events) != null ? _a : [], length);
+    let next = 0;
+    this.fDSPCode.start();
+    try {
+      for (let l = 0; l < length; l += size) {
+        const frames = Math.min(length - l, size);
+        for (let i = 0; i < numInputs; i++) {
+          const block = blockIn[i];
+          const input = inputs[i];
+          const end = input ? Math.min(input.length, l + size) : l;
+          if (end > l) {
+            block.set(input.subarray(l, end));
+            block.fill(0, end - l);
+          } else {
+            block.fill(0);
+          }
+        }
+        const due = [];
+        while (next < events.length && events[next].frame < l + frames) {
+          const event = events[next++];
+          due.push({ frame: event.frame - l, apply: event.apply });
+        }
+        this.fDSPCode.compute(
+          blockIn,
+          blockOut,
+          due.length ? due : void 0,
+          frames
+        );
+        for (let i = 0; i < numOutputs; i++) {
+          outputs[i].set(blockOut[i].subarray(0, frames), l);
+        }
+        (_b = options.onBlock) == null ? void 0 : _b.call(options, {
+          start: l,
+          frames,
+          outputs: outputs.map((o) => o.subarray(l, l + frames))
+        });
+      }
+    } finally {
+      while (next < events.length) events[next++].apply();
+      this.fDSPCode.stop();
+    }
+    return outputs;
+  }
+  /** The events as closures on whole frames within `[0, length]`, in time order. */
+  timedEvents(events, length) {
+    return events.map((event, order) => {
+      if (!Number.isFinite(event.frame))
+        throw new RangeError(
+          `render: an event frame must be a finite number, not ${event.frame}`
+        );
+      const frame = Math.min(
+        Math.max(Math.round(event.frame), 0),
+        length
+      );
+      const apply = "apply" in event ? event.apply : () => this.setParamValue(event.path, event.value);
+      return { frame, order, apply };
+    }).sort((a, b) => a.frame - b.frame || a.order - b.order);
+  }
+  /** The render of Float32Array frames, unchanged from earlier versions. */
+  renderFloat(inputs, length, onUpdate) {
     let l = 0;
     const outputs = new Array(this.fDSPCode.getNumOutputs()).fill(null).map(() => new Float32Array(length));
     this.fDSPCode.start();
@@ -4885,7 +5296,7 @@ var FaustPolyOfflineProcessor = class extends FaustOfflineProcessor {
 var FaustOfflineProcessor_default = FaustOfflineProcessor;
 
 // src/FaustSvgDiagrams.ts
-var FaustSvgDiagrams = class {
+var FaustSvgDiagrams = class _FaustSvgDiagrams {
   constructor(compiler) {
     this.compiler = compiler;
   }
@@ -4910,6 +5321,54 @@ var FaustSvgDiagrams = class {
       })
     );
     return svgs;
+  }
+  /**
+   * Shows a diagram of a set produced by {@link from} in a container of the page, and follows
+   * its links to the other diagrams of the set. With a steppable set (`-sst <n>` in the args
+   * of `from`), the diagram's own player is started: values on the wires, stepping, table;
+   * its links name the use of the target diagram, which is shown at the current sample.
+   * Browser only.
+   *
+   * @param container - the element the diagram replaces the content of
+   * @param svgs - the diagrams, as returned by {@link from}
+   * @param options - which file, use and sample to show, and a callback
+   * @returns the shown `<svg>` element
+   */
+  static display(container, svgs, options = {}) {
+    var _a;
+    const file = options.file || "process.svg";
+    const text = svgs[file];
+    if (text === void 0) throw new Error(`No diagram named ${file}`);
+    container.innerHTML = text.replace(/^<\?xml[^>]*\?>\s*/, "");
+    const svg = container.querySelector("svg");
+    if (!svg) throw new Error(`${file} holds no <svg> element`);
+    const show = (target) => _FaustSvgDiagrams.display(container, svgs, {
+      ...options,
+      ...target
+    });
+    const player = svg.querySelector("script.faust-svg-step");
+    if (player) {
+      const scope = globalThis;
+      if (!scope.FaustSvgStep) new Function(player.textContent || "")();
+      scope.FaustSvgStep(svg, {
+        use: options.use,
+        n: options.n,
+        onNavigate: show
+      });
+    } else {
+      for (const a of Array.from(svg.querySelectorAll("a"))) {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          const href = a.getAttributeNS(
+            "http://www.w3.org/1999/xlink",
+            "href"
+          ) || a.getAttribute("href") || "";
+          show({ file: href.split("#")[0] });
+        });
+      }
+    }
+    (_a = options.onShow) == null ? void 0 : _a.call(options, svg, file);
+    return svg;
   }
 };
 var FaustSvgDiagrams_default = FaustSvgDiagrams;
@@ -5428,7 +5887,7 @@ var SoundfileReader = class {
   static findSoundfilesFromMeta(dspMeta) {
     const soundfiles = {};
     const callback = (item) => {
-      if (item.type === "soundfile") {
+      if (item.type === "soundfile" || item.type === "convolve") {
         const urls = FaustBaseWebAudioDsp.splitSoundfileNames(item.url);
         urls.filter((url) => url.trim().length > 0).forEach(
           (url) => soundfiles[url] = null
@@ -5661,13 +6120,37 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
     });
     /** Received MIDI channel, as last sent to the processor. */
     this.fMidiChannel = 0;
+    /**
+     * Values the DSP was given on the audio thread -- by a sensor mapping or
+     * a MIDI controller -- after the node last wrote the same parameter.
+     * Those writes do not touch the `AudioParam`, so `getParamValue` answers
+     * from here first. A write of the node clears its entry.
+     *
+     * Last write wins in the order the node learns of them: a sensor write
+     * the processor applied just before a `setParamValue` it had not yet
+     * received, but reported after that call, is taken as the newer one
+     * until the next write of either.
+     */
+    this.fAudioThreadValues = {};
+    /**
+     * The node's own writes, for a node of a shared processor module: its
+     * processors declare no AudioParam for the program's controls (see
+     * `src/worklet/sharedProcessor.ts`),
+     * so `getParamValue` answers from here what it otherwise reads from the
+     * `AudioParam`, starting from each control's `init`. Null for a generated
+     * processor.
+     */
+    this.fParamValues = null;
     __privateAdd(this, _hasAccInput, false);
     __privateAdd(this, _hasGyrInput, false);
     this.handleMessageAux = (e) => {
+      var _a;
       if (e.data.type === "out-param" && this.fOutputHandler) {
         this.fOutputHandler(e.data.path, e.data.value);
-      } else if (e.data.type === "in-param" && this.fInputHandler) {
-        this.fInputHandler(e.data.path, e.data.value);
+      } else if (e.data.type === "in-param") {
+        if (e.data.fromNode === false)
+          this.fAudioThreadValues[e.data.path] = e.data.value;
+        (_a = this.fInputHandler) == null ? void 0 : _a.call(this, e.data.path, e.data.value);
       } else if (e.data.type === "plot" && this.fPlotHandler) {
         this.fPlotHandler(e.data.value, e.data.index, e.data.events);
       } else if (e.data.type === "nonfinite" && this.fNonFiniteHandler) {
@@ -5702,11 +6185,14 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
     this.fNonFiniteHandler = null;
     this.fDescriptor = [];
     this.fParamAliases = {};
+    if (options.sharedProcessor) this.fParamValues = {};
     this.fInputsItems = [];
     this.fUICallback = (item) => {
       if (item.type === "vslider" || item.type === "hslider" || item.type === "button" || item.type === "checkbox" || item.type === "nentry") {
         this.fInputsItems.push(item.address);
         this.fDescriptor.push(item);
+        if (this.fParamValues)
+          this.fParamValues[item.address] = item.init || 0;
         const registerAlias = (alias) => {
           if (!this.fParamAliases[alias]) {
             this.fParamAliases[alias] = item.address;
@@ -5900,13 +6386,22 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
    *
    * Unlike a note, a negative `time` throws instead of arriving late, and
    * nothing is sent. `AudioParam.setValueAtTime` is what rejects it, which
-   * is why that call comes first.
+   * is why that call comes first. A node of the shared processor module,
+   * which has no AudioParam, refuses it the same way.
    */
   setParamValue(path, value, time) {
     const resolved = this.fParamAliases[path] || path;
+    if (this.fParamValues) {
+      if (time !== void 0 && !(Number.isFinite(time) && time >= 0))
+        throw new RangeError(
+          `Faust: setParamValue time must be a finite time from 0 on, not ${time}`
+        );
+      this.fParamValues[resolved] = value;
+    }
     const param = this.parameters.get(resolved);
     if (param)
       param.setValueAtTime(value, time != null ? time : this.context.currentTime);
+    delete this.fAudioThreadValues[resolved];
     this.port.postMessage({
       type: "param",
       data: { path: resolved, value },
@@ -5914,9 +6409,13 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
     });
   }
   getParamValue(path) {
+    var _a, _b;
     const resolved = this.fParamAliases[path] || path;
+    if (resolved in this.fAudioThreadValues)
+      return this.fAudioThreadValues[resolved];
     const param = this.parameters.get(resolved);
-    return param ? param.value : 0;
+    if (param) return param.value;
+    return (_b = (_a = this.fParamValues) == null ? void 0 : _a[resolved]) != null ? _b : 0;
   }
   getParams() {
     return this.fInputsItems;
@@ -5934,9 +6433,11 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
     return this.fDescriptor;
   }
   init() {
+    this.fAudioThreadValues = {};
     this.port.postMessage({ type: "init" });
   }
   instanceInit() {
+    this.fAudioThreadValues = {};
     this.port.postMessage({ type: "instanceInit" });
   }
   instanceClear() {
@@ -5946,6 +6447,7 @@ var FaustAudioWorkletNode = class extends (globalThis.AudioWorkletNode || null) 
     this.port.postMessage({ type: "instanceConstants" });
   }
   instanceResetUserInterface() {
+    this.fAudioThreadValues = {};
     this.port.postMessage({ type: "instanceResetUserInterface" });
   }
   start() {
@@ -6267,7 +6769,53 @@ var FaustPolyScriptProcessorNode = class extends FaustScriptProcessorNode {
   }
 };
 
+// src/generated/workletSources.ts
+var monoProcessorSource = '(()=>{var pe=Object.defineProperty;var d=(S,e)=>pe(S,"name",{value:e,configurable:!0});var de=d((S,e,t=!0)=>{let{registerProcessor:s,AudioWorkletProcessor:n,sampleRate:r}=globalThis,a=globalThis,i=128,f=d(A=>A>=128&&A<240?A&15:-1,"statusChannel"),l=d(A=>{switch(A.type){case"midi":return f(A.data[0]);case"wam-midi":return f(A.data.bytes[0]);case"ctrlChange":case"pitchWheel":case"keyOn":case"keyOff":return A.data[0];default:return-1}},"messageChannel"),h=-2,m=-1,c=d(()=>{},"kCancelled"),P=16,V=16,{FaustBaseWebAudioDsp:F,FaustWasmInstantiator:O,FaustAudioWorkletProcessorCommunicator:C}=S,{processorName:z,dspName:B,dspMeta:le,effectMeta:ie,poly:W}=e,he=d(A=>{let w=["/gate","/freq","/gain","/key","/vel","/velocity"],u="address"in A&&!!w.find(o=>A.address.endsWith(o));return W&&u?null:A.type==="vslider"||A.type==="hslider"||A.type==="nentry"?{name:A.address,defaultValue:A.init||0,minValue:A.min||0,maxValue:A.max||0}:A.type==="button"||A.type==="checkbox"?{name:A.address,defaultValue:A.init||0,minValue:0,maxValue:1}:null},"analysePolyParameters"),q=class q extends n{constructor(u){super(u);this.paramValuesCache={};this.fNodeWrite=!1;this.fEventQueue=[];this.fEventSeq=0;this.fBlockEvents=[];this.fChangedFrames=[];this.fCommunicator=new C(this.port);let{parameterDescriptors:o}=this.constructor;o.forEach(I=>{this.paramValuesCache[I.name]=I.defaultValue||0});let{moduleId:p,instanceId:b}=u.processorOptions;!p||!b||(this.wamInfo={moduleId:p,instanceId:b})}static get parameterDescriptors(){let u=[],o=new Map,p=d(b=>I=>{let g=he(I);if(!g)return;let v=o.get(g.name);if(v===b)throw new Error(`Faust: control "${g.name}" is declared twice in the ${b}. Two widgets resolved to the same path, so one of them would be unreachable. Give them distinct labels or groups.`);if(v!==void 0)throw new Error(`Faust: control "${g.name}" is declared both in the ${v} and in the ${b}. A polyphonic DSP cannot share a control path between \\`process\\` and \\`effect\\`: setParamValue routes a path to one side only, so the other would keep its default. Declare it under a distinct path on each side and have the host write both.`);o.set(g.name,b),u.push(g)},"collect");return F.parseUI(le.ui,p("voice")),ie&&F.parseUI(ie.ui,p("effect")),u}setupWamEventHandler(){var g;if(!this.wamInfo)return;let{moduleId:u,instanceId:o}=this.wamInfo,{webAudioModules:p}=globalThis,b=p.getModuleScope(u),I=(g=b==null?void 0:b.paramMgrProcessors)==null?void 0:g[o];I&&(I.handleEvent||(I.handleEvent=v=>{v.type==="wam-midi"&&this.atTime(v,()=>this.midiMessage(v.data.bytes))}))}messageFrame(u){let o=Number.isFinite(u.frame)?u.frame:Number.isFinite(u.time)?u.time*r:null;return o===null?null:Math.round(o)}atTime(u,o){let p=this.messageFrame(u);if(p===null){o();return}let b={frame:p,seq:this.fEventSeq++,channel:l(u),apply:d(()=>{try{o()}catch(g){console.error(`Faust: a message timed for frame ${p} threw and was dropped`,g)}},"apply")},I=this.fEventQueue.length;for(;I>0&&this.fEventQueue[I-1].frame>p;)I--;this.fEventQueue.splice(I,0,b)}flushEvents(){this.fEventQueue.length=0;for(let u of this.fBlockEvents)u.seq>=0&&(u.apply=c)}flushChannelEvents(u){let o=this.fEventQueue,p=0;for(let b=0;b<o.length;b++)o[b].channel!==u&&(o[p++]=o[b]);o.length=p;for(let b of this.fBlockEvents)b.seq>=0&&b.channel===u&&(b.apply=c)}acceptsMidiChannel(u){let o=this.fDSPCode.getMidiChannel();return o===0||u===o-1}isPanic(u){return u===120||u===123}collectAutomation(u,o,p){let b=this.fChangedFrames;b.length=0;let I=this.paramValuesCache[u];for(let M=0;M<o.length;M++)o[M]!==I&&(I=o[M],b.push(M));if(b.length===0)return;let g=b.length>P?V:1;for(let M=0;M<b.length;M+=g){let _=b[M];p.push(this.paramEvent(u,o[_],_))}let v=b.length-1;if(v%g){let M=b[v];p.push(this.paramEvent(u,o[M],M))}}paramEvent(u,o,p){return{frame:p,seq:h,apply:d(()=>this.setParamValue(u,o),"apply")}}collectEvents(u,o){let p=this.fBlockEvents;p.length=0;for(let g in u)this.collectAutomation(g,u[g],p);if(this.fCommunicator.getNewAccDataAvailable()){let g=this.fCommunicator.getAcc();if(g){this.fCommunicator.setNewAccDataAvailable(!1);let{invert:v,...M}=g;p.push({frame:0,seq:m,apply:d(()=>this.propagateAcc(M,v),"apply")})}}if(this.fCommunicator.getNewGyrDataAvailable()){let g=this.fCommunicator.getGyr();g&&(this.fCommunicator.setNewGyrDataAvailable(!1),p.push({frame:0,seq:m,apply:d(()=>this.propagateGyr(g),"apply")}))}let b=o+i,I=0;for(;this.fEventQueue.length&&this.fEventQueue[0].frame<b;){let g=this.fEventQueue.shift();g.frame=Math.max(0,g.frame-o),g.seq=I++,p.push(g)}return p.length>1&&p.sort((g,v)=>g.frame-v.frame||g.seq-v.seq),p}process(u,o,p){let b=this.collectEvents(p,a.currentFrame);return this.fDSPCode.compute(u[0],o[0],b)}handleMessageAux(u){let o=u.data;switch(o.type){case"midi":{this.atTime(o,()=>{let p=o.data[0]&15;o.data[0]>>4===11&&this.isPanic(o.data[1])&&this.acceptsMidiChannel(p)&&this.flushChannelEvents(p),this.midiMessage(o.data)});break}case"ctrlChange":{this.atTime(o,()=>{this.isPanic(o.data[1])&&this.flushChannelEvents(o.data[0]),this.ctrlChange(o.data[0],o.data[1],o.data[2])});break}case"midiChannel":{this.fDSPCode.setMidiChannel(o.data);break}case"pitchWheel":{this.atTime(o,()=>this.pitchWheel(o.data[0],o.data[1]));break}case"keyOn":{this.atTime(o,()=>this.keyOn(o.data[0],o.data[1],o.data[2]));break}case"keyOff":{this.atTime(o,()=>this.keyOff(o.data[0],o.data[1],o.data[2]));break}case"param":{this.atTime(o,()=>this.setParamValue(o.data.path,o.data.value));break}case"setPlotHandler":{o.data?this.fDSPCode.setPlotHandler((p,b,I)=>this.port.postMessage({type:"plot",value:p,index:b,events:I})):this.fDSPCode.setPlotHandler(null);break}case"setNonFiniteHandler":{this.fDSPCode.setNonFiniteHandler(o.data?()=>this.port.postMessage({type:"nonfinite"}):null);break}case"setupWamEventHandler":{this.setupWamEventHandler();break}case"init":{this.fDSPCode.init();break}case"instanceInit":{this.fDSPCode.instanceInit();break}case"instanceClear":{this.flushEvents(),this.fDSPCode.instanceClear();break}case"instanceConstants":{this.fDSPCode.instanceConstants();break}case"instanceResetUserInterface":{this.fDSPCode.instanceResetUserInterface();break}case"start":{this.fDSPCode.start();break}case"stop":{this.flushEvents(),this.fDSPCode.stop();break}case"destroy":{this.flushEvents(),this.port.close(),this.fDSPCode.destroy();break}default:break}}setParamValue(u,o){this.fNodeWrite=!0,this.fDSPCode.setParamValue(u,o),this.fNodeWrite=!1,this.paramValuesCache[u]=o}midiMessage(u){this.fDSPCode.midiMessage(u)}ctrlChange(u,o,p){this.fDSPCode.ctrlChange(u,o,p)}pitchWheel(u,o){this.fDSPCode.pitchWheel(u,o)}keyOn(u,o,p){this.fDSPCode.keyOn(u,o,p)}keyOff(u,o,p){this.fDSPCode.keyOff(u,o,p)}propagateAcc(u,o=!1){this.fDSPCode.propagateAcc(u,o)}propagateGyr(u){this.fDSPCode.propagateGyr(u)}};d(q,"FaustAudioWorkletProcessor");let L=q,K=class K extends L{constructor(u){super(u);this.handleMessageAux=d(u=>{super.handleMessageAux(u)},"handleMessageAux");let{FaustMonoWebAudioDsp:o}=S,{factory:p,sampleSize:b}=u.processorOptions,I=O.createSyncMonoDSPInstance(p);this.fDSPCode=new o(I,r,b,128,p.soundfiles),this.port.addEventListener("message",this.handleMessageAux),this.port.start(),this.fDSPCode.setOutputParamHandler((g,v)=>this.port.postMessage({path:g,value:v,type:"out-param"})),this.fDSPCode.setInputParamHandler((g,v)=>this.port.postMessage({path:g,value:v,type:"in-param",fromNode:this.fNodeWrite})),this.fDSPCode.start()}};d(K,"FaustMonoAudioWorkletProcessor");let R=K,X=class X extends L{constructor(u){super(u);this.handleMessageAux=d(u=>{if(u.data.type==="allNotesOff"){this.flushEvents(),this.allNotesOff(u.data.data);return}super.handleMessageAux(u)},"handleMessageAux");let{FaustPolyWebAudioDsp:o}=S,{voiceFactory:p,mixerModule:b,voices:I,effectFactory:g,sampleSize:v,stopLevel:M}=u.processorOptions,_=O.createSyncPolyDSPInstance(p,b,I,g),me={...g==null?void 0:g.soundfiles,...p.soundfiles};this.fDSPCode=new o(_,r,v,128,me,M),this.port.addEventListener("message",this.handleMessageAux),this.port.start(),this.fDSPCode.setOutputParamHandler((U,Q)=>this.port.postMessage({path:U,value:Q,type:"out-param"})),this.fDSPCode.setInputParamHandler((U,Q)=>this.port.postMessage({path:U,value:Q,type:"in-param",fromNode:this.fNodeWrite})),this.fDSPCode.setActiveVoicesHandler(U=>this.port.postMessage({value:U,type:"active-voices"})),this.fDSPCode.start()}keyOn(u,o,p){this.fDSPCode.keyOn(u,o,p)}keyOff(u,o,p){this.fDSPCode.keyOff(u,o,p)}allNotesOff(u){this.fDSPCode.allNotesOff(u)}};d(X,"FaustPolyAudioWorkletProcessor");let $=X,ce=W?$:R;if(t){let A=z||B||(W?"mydsp_poly":"mydsp"),w=globalThis;w.__faustRegisteredProcessors||(w.__faustRegisteredProcessors=new Set),w.__faustRegisteredProcessors.has(A)||(s(A,ce),w.__faustRegisteredProcessors.add(A))}return W?$:R},"getFaustAudioWorkletProcessor"),oe=de;var Z=class Z{constructor(e){this.port=e,this.supportSharedArrayBuffer=!!globalThis.SharedArrayBuffer,this.byteLength=4*Uint8Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT}initializeBuffer(e){let t=0;this.uin8Invert=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewAccData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewGyrData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.f32Acc=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT,this.f32Gyr=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT}setNewAccDataAvailable(e){this.uin8NewAccData&&(this.uin8NewAccData[0]=+e)}getNewAccDataAvailable(){var e;return!!((e=this.uin8NewAccData)!=null&&e[0])}setNewGyrDataAvailable(e){this.uin8NewGyrData&&(this.uin8NewGyrData[0]=+e)}getNewGyrDataAvailable(){var e;return!!((e=this.uin8NewGyrData)!=null&&e[0])}setAcc({x:e,y:t,z:s},n=!1){if(!this.supportSharedArrayBuffer){let r={type:"acc",data:{x:e,y:t,z:s},invert:n};this.port.postMessage(r)}this.uin8NewAccData&&(this.uin8Invert[0]=+n,this.f32Acc[0]=e,this.f32Acc[1]=t,this.f32Acc[2]=s,this.uin8NewAccData[0]=1)}getAcc(){if(!this.uin8NewAccData)return;let e=!!this.uin8Invert[0],[t,s,n]=this.f32Acc;return{x:t,y:s,z:n,invert:e}}setGyr({alpha:e,beta:t,gamma:s}){if(!this.supportSharedArrayBuffer){let n={type:"gyr",data:{alpha:e,beta:t,gamma:s}};this.port.postMessage(n)}this.uin8NewGyrData&&(this.f32Gyr[0]=e,this.f32Gyr[1]=t,this.f32Gyr[2]=s,this.uin8NewGyrData[0]=1)}getGyr(){if(!this.uin8NewGyrData)return;let[e,t,s]=this.f32Gyr;return{alpha:e,beta:t,gamma:s}}};d(Z,"FaustAudioWorkletCommunicator");var Y=Z;var ee=class ee extends Y{constructor(e){if(super(e),this.supportSharedArrayBuffer)this.port.addEventListener("message",t=>{let{data:s}=t;s.type==="initSab"&&this.initializeBuffer(s.sab)});else{let t=new ArrayBuffer(this.byteLength);this.initializeBuffer(t),this.port.addEventListener("message",s=>{let n=s.data;switch(n.type){case"acc":{this.setAcc(n.data,n.invert);break}case"gyr":{this.setGyr(n.data);break}default:break}})}}};d(ee,"FaustAudioWorkletProcessorCommunicator");var G=ee;var te=class te{constructor(e){this.fExports=e}compute(e,t,s,n){this.fExports.compute(e,t,s,n)}getNumInputs(e){return this.fExports.getNumInputs(e)}getNumOutputs(e){return this.fExports.getNumOutputs(e)}getParamValue(e,t){return this.fExports.getParamValue(e,t)}getSampleRate(e){return this.fExports.getSampleRate(e)}init(e,t){this.fExports.init(e,t)}instanceClear(e){this.fExports.instanceClear(e)}instanceConstants(e,t){this.fExports.instanceConstants(e,t)}instanceInit(e,t){this.fExports.instanceInit(e,t)}instanceResetUserInterface(e){this.fExports.instanceResetUserInterface(e)}prepare(e,t,s,n){var r,a,i;return(i=(a=(r=this.fExports).prepare)==null?void 0:a.call(r,e,t,s,n))!=null?i:0}setParamValue(e,t,s){this.fExports.setParamValue(e,t,s)}};d(te,"FaustDspInstance");var k=te;var ne=class ne{static createWasmImport(e){return{env:{memory:e||new WebAssembly.Memory({initial:100}),memoryBase:0,tableBase:0,_abs:Math.abs,_acosf:Math.acos,_asinf:Math.asin,_atanf:Math.atan,_atan2f:Math.atan2,_ceilf:Math.ceil,_cosf:Math.cos,_expf:Math.exp,_floorf:Math.floor,_fmodf:d((t,s)=>t%s,"_fmodf"),_logf:Math.log,_log10f:Math.log10,_max_f:Math.max,_min_f:Math.min,_remainderf:d((t,s)=>t-Math.round(t/s)*s,"_remainderf"),_powf:Math.pow,_roundf:Math.round,_sinf:Math.sin,_sqrtf:Math.sqrt,_tanf:Math.tan,_acoshf:Math.acosh,_asinhf:Math.asinh,_atanhf:Math.atanh,_coshf:Math.cosh,_sinhf:Math.sinh,_tanhf:Math.tanh,_isnanf:Number.isNaN,_isinff:d(t=>!isFinite(t),"_isinff"),_copysignf:d((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysignf"),_acos:Math.acos,_asin:Math.asin,_atan:Math.atan,_atan2:Math.atan2,_ceil:Math.ceil,_cos:Math.cos,_exp:Math.exp,_floor:Math.floor,_fmod:d((t,s)=>t%s,"_fmod"),_log:Math.log,_log10:Math.log10,_max_:Math.max,_min_:Math.min,_remainder:d((t,s)=>t-Math.round(t/s)*s,"_remainder"),_pow:Math.pow,_round:Math.round,_sin:Math.sin,_sqrt:Math.sqrt,_tan:Math.tan,_acosh:Math.acosh,_asinh:Math.asinh,_atanh:Math.atanh,_cosh:Math.cosh,_sinh:Math.sinh,_tanh:Math.tanh,_isnan:Number.isNaN,_isinf:d(t=>!isFinite(t),"_isinf"),_copysign:d((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysign"),table:new WebAssembly.Table({initial:0,element:"anyfunc"})}}}static createWasmMemoryPoly(e,t,s,n,r){let a=Math.max(4,e),i=t,f=d(m=>{let c=65536;for(;c<m;)c*=2;return c},"pow2limit"),l=n?n.size:0,h=f(l+s.size*a+(s.inputs+s.outputs*2)*(i+r*t))/65536;return h=Math.max(2,h),new WebAssembly.Memory({initial:h})}static createWasmMemoryMono(e,t,s){let n=e,r=(t.size+(t.inputs+t.outputs)*(n+s*e))/65536;return new WebAssembly.Memory({initial:r*2})}static createMonoDSPInstanceAux(e,t,s=null){let n=e.exports,r=new k(n);return{memory:s||e.exports.memory,api:r,json:t}}static createMemoryMono(e){let t=JSON.parse(e.json),s=t.compile_options.match("-double")?8:4;return this.createWasmMemoryMono(s,t,8192)}static createMemoryPoly(e,t,s){let n=JSON.parse(t.json),r=s&&s.json?JSON.parse(s.json):null,a=n.compile_options.match("-double")?8:4;return this.createWasmMemoryPoly(e,a,n,r,8192)}static createMixerAux(e,t){let s={imports:{print:console.log},memory:{memory:t}};return new WebAssembly.Instance(e,s).exports}static async loadDSPFactory(e,t){let s=await fetch(e);if(!s.ok)throw new Error(`=> exception raised while running loadDSPFactory, file not found: ${e}`);let n=await s.arrayBuffer(),r=await WebAssembly.compile(n),i=await(await fetch(t)).text(),h=JSON.parse(i).compile_options.indexOf("wasm-e")!==-1;return{cfactory:0,code:new Uint8Array(n),module:r,json:i,poly:h}}static async loadDSPMixer(e,t){let s=null;return t?s=new Uint8Array(t.readFile(e,{encoding:"binary"})):s=await(await fetch(e)).arrayBuffer(),WebAssembly.compile(s)}static async createAsyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=await WebAssembly.instantiate(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=await WebAssembly.instantiate(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static createSyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=new WebAssembly.Instance(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=new WebAssembly.Instance(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static async createAsyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),i=(await WebAssembly.instantiate(e.module,this.createWasmImport(r))).exports,f=new k(i),l=this.createMixerAux(t,r);if(n){let m=(await WebAssembly.instantiate(n.module,this.createWasmImport(r))).exports,c=new k(m);return{memory:r,voices:s,voiceAPI:f,effectAPI:c,mixerAPI:l,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:f,mixerAPI:l,voiceJSON:e.json}}static createSyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),i=new WebAssembly.Instance(e.module,this.createWasmImport(r)).exports,f=new k(i),l=this.createMixerAux(t,r);if(n){let m=new WebAssembly.Instance(n.module,this.createWasmImport(r)).exports,c=new k(m);return{memory:r,voices:s,voiceAPI:f,effectAPI:c,mixerAPI:l,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:f,mixerAPI:l,voiceJSON:e.json}}};d(ne,"FaustWasmInstantiator");var se=ne,ue=se;function be(S,e,t){if(e===t||S.length===0)return S;let s=t/e,n=Math.min(1,s)*.97,r=32/n,a=8.6,i=d(h=>{let m=1,c=1;for(let P=1;P<64&&(c*=h/(2*P)*(h/(2*P)),m+=c,!(c<1e-17*m));P++);return m},"bessel"),f=i(a),l=new Float32Array(Math.ceil(S.length*s));for(let h=0;h<l.length;h++){let m=h/s,c=Math.max(0,Math.ceil(m-r)),P=Math.min(S.length-1,Math.floor(m+r)),V=0;for(let F=c;F<=P;F++){let O=Math.PI*n*(m-F),C=(m-F)/r;Math.abs(C)>=1||(V+=S[F]*(O===0?1:Math.sin(O)/O)*i(a*Math.sqrt(1-C*C))/f)}l[h]=V*n}return l}d(be,"resample");function fe(S,e,t,s){let n=new Float64Array(e*t);if(!S||S.audioBuffer.length===0)return n;let r=S.sampleRate/s,a=Math.max(1,Math.min(t,Math.floor(s/1e3))),i=S.audioBuffer.map(f=>be(f,S.sampleRate,s));for(let f=0;f<e;f++){let l=i[f%i.length],h=Math.min(l.length,t);for(let m=0;m<h;m++){let c=m-(t-a),P=l.length>t&&c>=0?.5*(1+Math.cos(Math.PI*(c+1)/a)):1;n[f*t+m]=l[m]*r*P}}return n}d(fe,"convolveCoefficients");var y=class y{static convertToAxis(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;default:return console.error("Error: Axis not found value: "+e),0}}static convertToCurve(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;case 3:return 3;default:return console.error("Error: Curve not found value: "+e),0}}static get Range(){return this._Range||(this._Range=class{constructor(e,t){this.fLo=Math.min(e,t),this.fHi=Math.max(e,t)}clip(e){return e<this.fLo?this.fLo:e>this.fHi?this.fHi:e}}),this._Range}static get Interpolator(){return this._Interpolator||(this._Interpolator=class{constructor(e,t,s,n){this.fRange=new y.Range(e,t),t!==e?(this.fCoef=(n-s)/(t-e),this.fOffset=s-e*this.fCoef):(this.fCoef=0,this.fOffset=(s+n)/2)}returnMappedValue(e){let t=this.fRange.clip(e);return this.fOffset+t*this.fCoef}getLowHigh(e,t){return{amin:this.fRange.fLo,amax:this.fRange.fHi}}}),this._Interpolator}static get Interpolator3pt(){return this._Interpolator3pt||(this._Interpolator3pt=class{constructor(e,t,s,n,r,a){this.fSegment1=new y.Interpolator(e,t,n,r),this.fSegment2=new y.Interpolator(t,s,r,a),this.fMid=t}returnMappedValue(e){return e<this.fMid?this.fSegment1.returnMappedValue(e):this.fSegment2.returnMappedValue(e)}getMappingValues(e,t,s){let n=this.fSegment1.getLowHigh(e,t),r=this.fSegment2.getLowHigh(t,s);return{amin:n.amin,amid:r.amin,amax:r.amax}}}),this._Interpolator3pt}static get UpConverter(){return this._UpConverter||(this._UpConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,n,r,a),this.fF2A=new y.Interpolator3pt(n,r,a,e,t,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,n,r,a),this.fF2A=new y.Interpolator3pt(n,r,a,e,t,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpConverter}static get DownConverter(){return this._DownConverter||(this._DownConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,a,r,n),this.fF2A=new y.Interpolator3pt(n,r,a,s,t,e)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,a,r,n),this.fF2A=new y.Interpolator3pt(n,r,a,s,t,e)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownConverter}static get UpDownConverter(){return this._UpDownConverter||(this._UpDownConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,n,a,n),this.fF2A=new y.Interpolator(n,a,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,n,a,n),this.fF2A=new y.Interpolator(n,a,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpDownConverter}static get DownUpConverter(){return this._DownUpConverter||(this._DownUpConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,a,n,a),this.fF2A=new y.Interpolator(n,a,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,a,n,a),this.fF2A=new y.Interpolator(n,a,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownUpConverter}static buildHandler(e,t,s,n,r,a,i){switch(e){case 0:return new y.UpConverter(t,s,n,r,a,i);case 1:return new y.DownConverter(t,s,n,r,a,i);case 2:return new y.UpDownConverter(t,s,n,r,a,i);case 3:return new y.DownUpConverter(t,s,n,r,a,i);default:return new y.UpConverter(t,s,n,r,a,i)}}};d(y,"FaustSensors");var N=y;function x(...S){H.gDebug&&console.log(...S)}d(x,"debugLog");var re=class re{constructor(e,t){this.memory=e,this.allocatedBytes=t}alloc(e){let t=this.allocatedBytes+7&-8,s=t+e,n=this.memory.buffer.byteLength;if(s>n){let r=Math.ceil((s-n)/65536);x(`GROW: ${r} pages`),this.memory.grow(r)}return this.allocatedBytes=s,t}getBuffer(){return this.memory.buffer}getInt32Array(){return new Int32Array(this.memory.buffer)}getInt64Array(){return new BigInt64Array(this.memory.buffer)}getFloat32Array(){return new Float32Array(this.memory.buffer)}getFloat64Array(){return new Float64Array(this.memory.buffer)}};d(re,"WasmAllocator");var J=re,D=class D{static get MAX_SOUNDFILE_PARTS(){return 256}static get MAX_CHAN(){return 64}static get BUFFER_SIZE(){return 1024}static get SAMPLE_RATE(){return 44100}constructor(e,t,s,n,r,a){this.fSampleSize=t,this.fIntSize=this.fSampleSize,this.fPtrSize=4,this.fAllocator=e,x(`Soundfile constructor: curChan: ${s}, length: ${n}, totalParts: ${a}`),this.fPtr=e.alloc(4*this.fPtrSize+12),this.fLength=e.alloc(D.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fSR=e.alloc(D.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fOffset=e.alloc(D.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fBuffers=this.allocBuffers(s,n);let i=this.fAllocator.getInt32Array();i[this.fPtr>>2]=this.fBuffers,i[this.fPtr+this.fPtrSize>>2]=this.fLength,i[this.fPtr+2*this.fPtrSize>>2]=this.fSR,i[this.fPtr+3*this.fPtrSize>>2]=this.fOffset,i[this.fPtr+4*this.fPtrSize>>2]=s,i[this.fPtr+4*this.fPtrSize+4>>2]=a,i[this.fPtr+4*this.fPtrSize+8>>2]=this.fSampleSize===8?1:0;for(let f=0;f<s;f++){let l=i[(this.fBuffers>>2)+f];x(`allocBuffers AFTER: ${f} - ${l}`)}}allocBuffers(e,t){let s=this.fAllocator.alloc(e*this.fPtrSize);x(`allocBuffers buffers: ${s}`);for(let n=0;n<e;n++){let r=this.fAllocator.alloc(t*this.fSampleSize),a=this.fAllocator.getInt32Array();a[(s>>2)+n]=r}return s}copyToOut(e,t,s,n){if(this.fIntSize===4){let r=this.fAllocator.getInt32Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=n.audioBuffer[0].length,r[(this.fSR>>Math.log2(this.fIntSize))+e]=n.sampleRate,r[(this.fOffset>>Math.log2(this.fIntSize))+e]=s}else{let r=this.fAllocator.getInt64Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(n.audioBuffer[0].length),r[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(n.sampleRate),r[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(s)}x(`copyToOut: part: ${e}, maxChannels: ${t}, offset: ${s}, buffer: ${n}`),this.fSampleSize===8?this.copyToOutReal64(t,s,n):this.copyToOutReal32(t,s,n)}copyToOutReal32(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat32Array();for(let a=0;a<s.audioBuffer.length;a++){let i=s.audioBuffer[a],f=n[(this.fBuffers>>2)+a],l=f+t*this.fSampleSize>>Math.log2(this.fSampleSize),h=f+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize);x(`copyToOutReal32 begin: ${l}, end: ${h}, delta: ${h-l}`);let m=r.subarray(f+t*this.fSampleSize>>Math.log2(this.fSampleSize),f+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let c=0;c<i.length;c++)m[c]=i[c]}}copyToOutReal64(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat64Array();for(let a=0;a<s.audioBuffer.length;a++){let i=s.audioBuffer[a],f=n[(this.fBuffers>>2)+a],l=f+t*this.fSampleSize>>Math.log2(this.fSampleSize),h=f+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize);x(`copyToOutReal64 begin: ${l}, end: ${h}, delta: ${h-l}`);let m=r.subarray(f+t*this.fSampleSize>>Math.log2(this.fSampleSize),f+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let c=0;c<i.length;c++)m[c]=i[c]}}emptyFile(e,t){if(this.fIntSize===4){let s=this.fAllocator.getInt32Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=D.BUFFER_SIZE,s[(this.fSR>>Math.log2(this.fIntSize))+e]=D.SAMPLE_RATE,s[(this.fOffset>>Math.log2(this.fIntSize))+e]=t}else{let s=this.fAllocator.getInt64Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(D.BUFFER_SIZE),s[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(D.SAMPLE_RATE),s[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(t)}return t+D.BUFFER_SIZE}displayMemory(e="",t=!1){console.log("Soundfile memory: "+e),console.log(`fPtr: ${this.fPtr}`),console.log(`fBuffers: ${this.fBuffers}`),console.log(`fLength: ${this.fLength}`),console.log(`fSR: ${this.fSR}`),console.log(`fOffset: ${this.fOffset}`);let s=this.fAllocator.getInt32Array();t&&console.log(`HEAP32: ${s}`),console.log(`HEAP32[this.fPtr >> 2]: ${s[this.fPtr>>2]}`),console.log(`HEAP32[(this.fPtr + ptrSize) >> 2]: ${s[this.fPtr+this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 2 * ptrSize) >> 2]: ${s[this.fPtr+2*this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 3 * ptrSize) >> 2]: ${s[this.fPtr+3*this.fPtrSize>>2]}`)}getPtr(){return this.fPtr}getHEAP32(){return this.fAllocator.getInt32Array()}getHEAPFloat32(){return this.fAllocator.getFloat32Array()}getHEAPFloat64(){return this.fAllocator.getFloat64Array()}};d(D,"Soundfile");var T=D,E=class E{constructor(e,t,s){this.fOutputHandler=null;this.fInputHandler=null;this.fComputeHandler=null;this.fNonFiniteHandler=null;this.fNonFiniteReported=!1;this.fPlotHandler=null;this.fCachedEvents=[];this.fBufferNum=0;this.fInChannels=[];this.fOutChannels=[];this.fOutputsTimer=5;this.fInputsItems=[];this.fOutputsItems=[];this.fDescriptor=[];this.fSoundfiles=[];this.fSoundfileBuffers={};this.fConvolves=[];this.fInBase=[];this.fOutBase=[];this.fPitchwheelLabel=[];this.fCtrlLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOnLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOffLabel=new Array(128).fill(null).map(()=>[]);this.fMidiChannel=0;this.fPathTable={};this.fUnknownPaths=new Set;this.fUICallback=d(e=>{var t,s,n;if(e.type==="hbargraph"||e.type==="vbargraph"){let r=d(a=>{this.fPathTable[a]===void 0&&(this.fPathTable[a]=e.index)},"registerPath");this.fOutputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label)}else if(e.type==="vslider"||e.type==="hslider"||e.type==="button"||e.type==="checkbox"||e.type==="nentry"){let r=d(f=>{this.fPathTable[f]===void 0&&(this.fPathTable[f]=e.index)},"registerPath");if(this.fInputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label),this.fDescriptor.push(e),!e.meta)return;let a=(t=e.min)!=null?t:0,i=(s=e.max)!=null?s:1;e.meta.forEach(f=>{let{midi:l,acc:h,gyr:m}=f;if(l){let c=l.trim();if(c==="pitchwheel"){let P=c.match(/^pitchwheel\\s(\\d+)/);P?this.fPitchwheelLabel.push({path:e.address,chan:parseInt(P[1]),min:a,max:i}):this.fPitchwheelLabel.push({path:e.address,chan:0,min:a,max:i})}else{let P=c.match(/^ctrl\\s(\\d+)\\s(\\d+)/),V=c.match(/^ctrl\\s(\\d+)/),F=c.match(/^key\\s+(\\d+)(?:\\s+(\\d+))?$/),O=c.match(/^keyon\\s+(\\d+)(?:\\s+(\\d+))?$/),C=c.match(/^keyoff\\s+(\\d+)(?:\\s+(\\d+))?$/);if(P)this.fCtrlLabel[parseInt(P[1])].push({path:e.address,chan:parseInt(P[2]),min:a,max:i});else if(V)this.fCtrlLabel[parseInt(V[1])].push({path:e.address,chan:0,min:a,max:i});else if(F){let z=parseInt(F[1]),B=F[2]?parseInt(F[2]):0;this.fMidiKeyLabel[z].push({path:e.address,chan:B,min:a,max:i})}else if(O){let z=parseInt(O[1]),B=O[2]?parseInt(O[2]):0;this.fMidiKeyOnLabel[z].push({path:e.address,chan:B,min:a,max:i})}else if(C){let z=parseInt(C[1]),B=C[2]?parseInt(C[2]):0;this.fMidiKeyOffLabel[z].push({path:e.address,chan:B,min:a,max:i})}}}if(h){let c=h.trim().split(" ").map(Number);this.setupAccHandler(e.address,N.convertToAxis(c[0]),N.convertToCurve(c[1]),c[2],c[3],c[4],e.min,e.init,e.max)}if(m){let c=m.trim().split(" ").map(Number);this.setupGyrHandler(e.address,N.convertToAxis(c[0]),N.convertToCurve(c[1]),c[2],c[3],c[4],e.min,e.init,e.max)}})}else if(e.type==="soundfile")this.fSoundfiles.push({name:e.label,url:e.url,index:e.index,basePtr:-1});else if(e.type==="convolve"){let r=(n=e.meta)==null?void 0:n.find(a=>a.clock_ratio);this.fConvolves.push({paths:[e.address,e.shortname,e.label],files:E.splitSoundfileNames(e.url),channels:e.channels,length:e.length,dataBytes:e.data_bytes,index:e.index,ratio:r?Number(r.clock_ratio):1,data:0,current:0})}},"fUICallback");this.fProcessing=!1;this.fDestroyed=!1;this.fFirstCall=!0;this.fBufferSize=t,this.fPtrSize=e,this.fSampleSize=e,this.fSoundfileBuffers=s,this.fAcc={x:[],y:[],z:[]},this.fGyr={x:[],y:[],z:[]}}warnUnknownPath(e,t){this.fUnknownPaths.has(e)||(this.fUnknownPaths.add(e),console.warn(`Faust: unknown parameter path "${e}", ${t}. Use getParams() for the list of valid paths.`))}renderBlock(e,t,s=this.fBufferSize){if(!e||e.length===0){s>0&&t(0,s);return}let n=0;for(let r=0;r<e.length;r++){let a=e[r],i=Math.min(Math.max(a.frame,0),s);i>n&&(t(n,i-n),n=i),a.apply()}n<s&&t(n,s-n)}applyEvents(e){if(e)for(let t=0;t<e.length;t++)e[t].apply()}setInputOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t}setBufferOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t;for(let s=0;s<this.fOutBase.length;s++)this.fHEAP32[(this.fAudioOutputs>>2)+s]=this.fOutBase[s]+t}static remap(e,t,s,n,r){return(e-t)/(s-t)*(r-n)+n}static parseUI(e,t){e.forEach(s=>this.parseGroup(s,t))}static parseGroup(e,t){e.items&&this.parseItems(e.items,t)}static parseItems(e,t){e.forEach(s=>this.parseItem(s,t))}static parseItem(e,t){e.type==="vgroup"||e.type==="hgroup"||e.type==="tgroup"?this.parseItems(e.items,t):t(e)}static splitSoundfileNames(e){return e.replace(/^\\{|\\}$/g,"").split(";").map(s=>s.length<=2?"":s.substring(1,s.length-1)).map(s=>s.trim()).filter(s=>s.length>0)}get hasAccInput(){return this.fAcc.x.length+this.fAcc.y.length+this.fAcc.z.length>0}propagateAcc(e,t=!1){let{x:s,y:n,z:r}=e;t?(s!==null&&this.fAcc.x.forEach(a=>a(-s)),n!==null&&this.fAcc.y.forEach(a=>a(-n)),r!==null&&this.fAcc.z.forEach(a=>a(-r))):(s!==null&&this.fAcc.x.forEach(a=>a(s)),n!==null&&this.fAcc.y.forEach(a=>a(n)),r!==null&&this.fAcc.z.forEach(a=>a(r)))}get hasGyrInput(){return this.fGyr.x.length+this.fGyr.y.length+this.fGyr.z.length>0}propagateGyr(e){let{alpha:t,beta:s,gamma:n}=e;t!==null&&this.fGyr.x.forEach(r=>r(t)),s!==null&&this.fGyr.y.forEach(r=>r(s)),n!==null&&this.fGyr.z.forEach(r=>r(n))}setupAccHandler(e,t,s,n,r,a,i,f,l){let h=N.buildHandler(s,n,r,a,i,f,l);switch(t){case 0:this.fAcc.x.push(m=>this.setParamValue(e,h.uiToFaust(m)));break;case 1:this.fAcc.y.push(m=>this.setParamValue(e,h.uiToFaust(m)));break;case 2:this.fAcc.z.push(m=>this.setParamValue(e,h.uiToFaust(m)));break}}setupGyrHandler(e,t,s,n,r,a,i,f,l){let h=N.buildHandler(s,n,r,a,i,f,l);switch(t){case 0:this.fGyr.x.push(m=>this.setParamValue(e,h.uiToFaust(m)));break;case 1:this.fGyr.y.push(m=>this.setParamValue(e,h.uiToFaust(m)));break;case 2:this.fGyr.z.push(m=>this.setParamValue(e,h.uiToFaust(m)));break}}static extractUrlsFromMeta(e){let t=e.meta.find(s=>s.soundfiles!==void 0);return t?t.soundfiles.split(";").filter(s=>s!==""):[]}loadSoundfile(e,t,s,n){x(`Soundfile ${s} paths: ${n}`);let r=E.splitSoundfileNames(n),a=this.fSoundfiles.find(i=>i.url===n);if(!a)throw new Error(`Soundfile with ${n} cannot be found !}`);if(a.basePtr!==-1){let i=e.getInt32Array();x(`Soundfile CACHE ${n}} : ${s} loaded at ${a.basePtr} in wasm memory with index ${a.index}`),i[t+a.index>>2]=a.basePtr}else{let i=this.createSoundfile(e,r,this.fSoundfileBuffers);if(i){let f=i.getHEAP32();a.basePtr=i.getPtr(),x(`Soundfile ${s} loaded at ${a.basePtr} in wasm memory with index ${a.index}`),f[t+a.index>>2]=a.basePtr}else console.log(`Soundfile ${s} for ${n} cannot be created !}`)}}createSoundfile(e,t,s,n){let r=1,a=0;for(let l of t){let h=0,m=0,c=s==null?void 0:s[l];c?(h=c.audioBuffer.length,m=c.audioBuffer[0].length):(m=T.BUFFER_SIZE,h=1),r=Math.max(r,h),a+=m}a+=(T.MAX_SOUNDFILE_PARTS-t.length)*T.BUFFER_SIZE;let i=new T(e,this.fSampleSize,r,a,r,t.length),f=0;for(let l=0;l<t.length;l++){let h=t[l],m=s==null?void 0:s[h];m?(i.copyToOut(l,r,f,m),f+=m.audioBuffer[0].length):f=i.emptyFile(l,f)}for(let l=t.length;l<T.MAX_SOUNDFILE_PARTS;l++)f=i.emptyFile(l,f);return i}initSoundfileMemory(e,t){for(let{name:s,url:n}of this.fSoundfiles)this.loadSoundfile(e,t,s,n)}prepareConvolves(e,t,s,n,r){for(let a of e){let{channels:i,length:f,dataBytes:l,files:h}=a,m=t.alloc(8*i*f),c=t.alloc(l*h.length+56);a.data=c+63&-64,h.forEach((P,V)=>{var O,C;if(new Float64Array(s.buffer,m,i*f).set(fe((O=this.fSoundfileBuffers)==null?void 0:O[P],i,f,r*a.ratio)),!((C=n.prepare)==null?void 0:C.call(n,0,a.index,m,a.data+V*l)))throw new Error(`Response ${P} cannot be prepared !`)})}}installConvolves(e,t,s){if(e.length===0)return;let n=new Int32Array(t.buffer);for(let{index:r,data:a,files:i,current:f}of e)n.set([f,i.length,a],s+r>>2)}findConvolve(e){return this.fConvolves.find(t=>t.paths.includes(e))}updateOutputs(){this.fOutputsItems.length>0&&this.fOutputHandler&&this.fOutputsTimer--===0&&(this.fOutputsTimer=5,this.fOutputsItems.forEach(e=>{var t;return(t=this.fOutputHandler)==null?void 0:t.call(this,e,this.getParamValue(e))}))}metadata(e){this.fJSONDsp.meta&&this.fJSONDsp.meta.forEach(t=>e(Object.keys(t)[0],t[Object.keys(t)[0]]))}compute(e,t,s,n){return!1}static growMemoryTo(e,t){let s=e.buffer.byteLength;t>s&&e.grow(Math.ceil((t-s)/65536))}blockFrames(e){if(e===void 0)return this.fBufferSize;if(!Number.isInteger(e)||e<0||e>this.fBufferSize)throw new RangeError(`compute: count must be a whole number of frames in [0, ${this.fBufferSize}], not ${e}`);return e}setOutputParamHandler(e){this.fOutputHandler=e}getOutputParamHandler(){return this.fOutputHandler}callOutputParamHandler(e,t){this.fOutputHandler&&this.fOutputHandler(e,t)}setInputParamHandler(e){this.fInputHandler=e}getInputParamHandler(){return this.fInputHandler}callInputParamHandler(e,t){this.fInputHandler&&this.fInputHandler(e,t)}setComputeHandler(e){this.fComputeHandler=e}getComputeHandler(){return this.fComputeHandler}setPlotHandler(e){this.fPlotHandler=e}getPlotHandler(){return this.fPlotHandler}setNonFiniteHandler(e){this.fNonFiniteHandler=e}getNonFiniteHandler(){return this.fNonFiniteHandler}clearNonFinite(){if(!this.fNonFiniteHandler)return;let e=!1,t=this.getNumOutputs();for(let s=0;s<t;s++){let n=this.fOutChannels[s],r=0;for(let a=0;a<n.length;a++)r+=n[a];if(r-r!==0)for(let a=0;a<n.length;a++){let i=n[a];i-i!==0&&(n[a]=0,e=!0)}}e&&!this.fNonFiniteReported&&(this.fNonFiniteReported=!0,this.fNonFiniteHandler())}getNumInputs(){return-1}getNumOutputs(){return-1}static parseMidiChannel(e){if(!e)return 0;let t,s="";for(let r of e)if(typeof r.options=="string"){let a=r.options.match(/\\[midichannel:([^\\]]*)\\]/);a&&(t=a[1],s="[midichannel] option")}if(t===void 0)for(let r of e)typeof r.midichannel=="string"&&(t=r.midichannel,s="midichannel metadata");if(t===void 0||t.trim()==="")return 0;let n=/^\\s*\\d+\\s*$/.test(t)?Number(t):NaN;return n>=0&&n<=16?n:(console.warn(`Faust: invalid MIDI channel \'${t}\' in ${s}: should be in 1..16, or 0 for all channels`),0)}setMidiChannel(e){this.fMidiChannel=Number.isInteger(e)&&e>=0&&e<=16?e:0}getMidiChannel(){return this.fMidiChannel}acceptMidiStatus(e){return this.fMidiChannel===0||e>=240||(e&15)===this.fMidiChannel-1}midiMessage(e){if(!this.acceptMidiStatus(e[0]))return;this.fPlotHandler&&this.fCachedEvents.push({data:e,type:"midi"});let t=e[0]>>4,s=e[0]&15,n=e[1],r=e[2];if(t===11)return this.ctrlChange(s,n,r);if(t===14)return this.pitchWheel(s,r*128+n);if(t===9)return r>0?this.keyOn(s,n,r):this.keyOff(s,n,r);if(t===8)return this.keyOff(s,n,r)}ctrlChange(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"ctrlChange",data:[e,t,s]}),this.fCtrlLabel[t].length&&this.fCtrlLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,E.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOn(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOn",data:[e,t,s]}),this.fMidiKeyOnLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,E.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,E.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOff(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOff",data:[e,t,s]}),this.fMidiKeyOffLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,E.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,0),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}pitchWheel(e,t){this.fPlotHandler&&this.fCachedEvents.push({type:"pitchWheel",data:[e,t]}),this.fPitchwheelLabel.forEach(s=>{let{path:n,chan:r}=s;(r===0||e===r-1)&&(this.setParamValue(n,E.remap(t,0,16383,s.min,s.max)),this.fOutputHandler&&this.fOutputHandler(n,this.getParamValue(n)))})}setParamValue(e,t){}getParamValue(e){return 0}getParams(){return this.fInputsItems}getMeta(){return this.fJSONDsp}getJSON(){return JSON.stringify(this.getMeta())}getUI(){return this.fJSONDsp.ui}getDescriptors(){return this.fDescriptor}hasSoundfiles(){return this.fSoundfiles.length>0}startSensors(){this.startSensors()}stopSensors(){this.stopSensors()}init(){}instanceInit(){}instanceClear(){}instanceConstants(){}instanceResetUserInterface(){}start(){this.fProcessing=!0}stop(){this.fProcessing=!1}destroy(){this.fDestroyed=!0,this.fOutputHandler=null,this.fInputHandler=null,this.fComputeHandler=null,this.fPlotHandler=null}};d(E,"FaustBaseWebAudioDsp"),E.gDebug=!1;var H=E,ae=class ae extends H{constructor(t,s,n,r,a){super(n,r,a);this.fRenderSlice=d((t,s)=>{this.setBufferOffset(t),this.fInstance.api.compute(this.fDSP,s,this.fAudioInputs,this.fAudioOutputs)},"fRenderSlice");if(this.fInstance=t,this.fSampleRate=s,this.fJSONDsp=JSON.parse(this.fInstance.json),this.fMidiChannel=H.parseMidiChannel(this.fJSONDsp.meta),H.parseUI(this.fJSONDsp.ui,this.fUICallback),this.fEndMemory=this.initMemory(),this.fInstance.api.init(this.fDSP,s),this.fSoundfiles.length>0){let i=new J(this.fInstance.memory,this.fEndMemory);this.initSoundfileMemory(i,this.fDSP)}if(this.fConvolves.length>0){let i=new J(this.fInstance.memory,this.fSoundfiles.length>0?this.fInstance.memory.buffer.byteLength:this.fEndMemory);this.prepareConvolves(this.fConvolves,i,this.fInstance.memory,this.fInstance.api,s),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP)}}init(){this.fInstance.api.init(this.fDSP,this.fSampleRate),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP)}instanceInit(){this.fInstance.api.instanceInit(this.fDSP,this.fSampleRate)}instanceClear(){this.fInstance.api.instanceClear(this.fDSP)}instanceConstants(){this.fInstance.api.instanceConstants(this.fDSP,this.fSampleRate)}instanceResetUserInterface(){this.fInstance.api.instanceResetUserInterface(this.fDSP)}initMemory(){this.fDSP=0;let t=this.fJSONDsp.size;this.fAudioInputs=t,this.fAudioOutputs=this.fAudioInputs+this.getNumInputs()*this.fPtrSize;let s=this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize,n=s+this.getNumInputs()*this.fBufferSize*this.fSampleSize,r=n+this.getNumOutputs()*this.fBufferSize*this.fSampleSize;H.growMemoryTo(this.fInstance.memory,r);let a=this.fInstance.memory.buffer,i=new Int32Array(a),f=this.fSampleSize===4?new Float32Array(a):new Float64Array(a);if(this.getNumInputs()>0){for(let h=0;h<this.getNumInputs();h++)i[(this.fAudioInputs>>2)+h]=s+this.fBufferSize*this.fSampleSize*h;let l=i.subarray(this.fAudioInputs>>2,this.fAudioInputs+this.getNumInputs()*this.fPtrSize>>2);for(let h=0;h<this.getNumInputs();h++)this.fInChannels[h]=f.subarray(l[h]>>Math.log2(this.fSampleSize),l[h]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}if(this.getNumOutputs()>0){for(let h=0;h<this.getNumOutputs();h++)i[(this.fAudioOutputs>>2)+h]=n+this.fBufferSize*this.fSampleSize*h;let l=i.subarray(this.fAudioOutputs>>2,this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize>>2);for(let h=0;h<this.getNumOutputs();h++)this.fOutChannels[h]=f.subarray(l[h]>>Math.log2(this.fSampleSize),l[h]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}this.fHEAP32=i,this.fInBase=[];for(let l=0;l<this.getNumInputs();l++)this.fInBase[l]=i[(this.fAudioInputs>>2)+l];this.fOutBase=[];for(let l=0;l<this.getNumOutputs();l++)this.fOutBase[l]=i[(this.fAudioOutputs>>2)+l];return r}toString(){return`============== Mono Memory layout ==============\n        this.fBufferSize: ${this.fBufferSize}\n        this.fJSONDsp.size: ${this.fJSONDsp.size}\n        this.fAudioInputs: ${this.fAudioInputs}\n        this.fAudioOutputs: ${this.fAudioOutputs}\n        this.fDSP: ${this.fDSP}`}compute(t,s,n,r){if(this.fDestroyed)return!1;let a=this.blockFrames(r);if(!this.fProcessing)return this.applyEvents(n),!0;if(this.fFirstCall&&(this.initMemory(),this.fFirstCall=!1),typeof t=="function")t(this.fInChannels);else{if(this.getNumInputs()>0&&(!t||!t[0]||t[0].length===0))return this.applyEvents(n),!0;if(this.getNumOutputs()>0&&typeof s!="function"&&(!s||!s[0]||s[0].length===0))return this.applyEvents(n),!0;if(t!==void 0)for(let f=0;f<Math.min(this.getNumInputs(),t.length);f++)this.fInChannels[f].set(t[f])}this.fComputeHandler&&this.fComputeHandler(a),this.renderBlock(n,this.fRenderSlice,a),this.updateOutputs(),this.clearNonFinite();let i=this.fOutChannels;if(typeof s=="function")s(this.fOutChannels);else{for(let f=0;f<Math.min(this.getNumOutputs(),s.length);f++){let l=this.fOutChannels[f];s[f].set(l)}i=s}return this.fPlotHandler&&(this.fPlotHandler(i,this.fBufferNum++,this.fCachedEvents.length?this.fCachedEvents:void 0),this.fCachedEvents=[]),!0}metadata(t){super.metadata(t)}getNumInputs(){return this.fInstance.api.getNumInputs(this.fDSP)}getNumOutputs(){return this.fInstance.api.getNumOutputs(this.fDSP)}setParamValue(t,s){let n=this.findConvolve(t);if(n)return n.current=Math.trunc(s),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP);let r=this.fPathTable[t];if(r===void 0)return this.warnUnknownPath(t,"ignored");this.fPlotHandler&&this.fCachedEvents.push({type:"param",data:{path:t,value:s}}),this.fInstance.api.setParamValue(this.fDSP,r,s),this.callInputParamHandler(t,this.getParamValue(t))}getParamValue(t){let s=this.findConvolve(t);if(s)return s.current;let n=this.fPathTable[t];return n===void 0?(this.warnUnknownPath(t,"returning 0"),0):this.fInstance.api.getParamValue(this.fDSP,n)}getMeta(){return this.fJSONDsp}getJSON(){return this.fInstance.json}getDescriptors(){return this.fDescriptor}getUI(){return this.fJSONDsp.ui}};d(ae,"FaustMonoWebAudioDsp");var j=ae;oe({FaustBaseWebAudioDsp:H,FaustMonoWebAudioDsp:j,FaustWasmInstantiator:ue,FaustAudioWorkletProcessorCommunicator:G,FaustPolyWebAudioDsp:void 0,FaustWebAudioDspVoice:void 0},faustData);})();\n';
+var polyProcessorSource = '(()=>{var be=Object.defineProperty;var d=(M,e)=>be(M,"name",{value:e,configurable:!0});var ge=d((M,e,t=!0)=>{let{registerProcessor:s,AudioWorkletProcessor:n,sampleRate:r}=globalThis,a=globalThis,i=128,u=d(A=>A>=128&&A<240?A&15:-1,"statusChannel"),c=d(A=>{switch(A.type){case"midi":return u(A.data[0]);case"wam-midi":return u(A.data.bytes[0]);case"ctrlChange":case"pitchWheel":case"keyOn":case"keyOff":return A.data[0];default:return-1}},"messageChannel"),h=-2,f=-1,m=d(()=>{},"kCancelled"),S=16,H=16,{FaustBaseWebAudioDsp:O,FaustWasmInstantiator:C,FaustAudioWorkletProcessorCommunicator:D}=M,{processorName:T,dspName:U,dspMeta:ce,effectMeta:ue,poly:$}=e,me=d(A=>{let k=["/gate","/freq","/gain","/key","/vel","/velocity"],l="address"in A&&!!k.find(o=>A.address.endsWith(o));return $&&l?null:A.type==="vslider"||A.type==="hslider"||A.type==="nentry"?{name:A.address,defaultValue:A.init||0,minValue:A.min||0,maxValue:A.max||0}:A.type==="button"||A.type==="checkbox"?{name:A.address,defaultValue:A.init||0,minValue:0,maxValue:1}:null},"analysePolyParameters"),Q=class Q extends n{constructor(l){super(l);this.paramValuesCache={};this.fNodeWrite=!1;this.fEventQueue=[];this.fEventSeq=0;this.fBlockEvents=[];this.fChangedFrames=[];this.fCommunicator=new D(this.port);let{parameterDescriptors:o}=this.constructor;o.forEach(v=>{this.paramValuesCache[v.name]=v.defaultValue||0});let{moduleId:p,instanceId:b}=l.processorOptions;!p||!b||(this.wamInfo={moduleId:p,instanceId:b})}static get parameterDescriptors(){let l=[],o=new Map,p=d(b=>v=>{let g=me(v);if(!g)return;let P=o.get(g.name);if(P===b)throw new Error(`Faust: control "${g.name}" is declared twice in the ${b}. Two widgets resolved to the same path, so one of them would be unreachable. Give them distinct labels or groups.`);if(P!==void 0)throw new Error(`Faust: control "${g.name}" is declared both in the ${P} and in the ${b}. A polyphonic DSP cannot share a control path between \\`process\\` and \\`effect\\`: setParamValue routes a path to one side only, so the other would keep its default. Declare it under a distinct path on each side and have the host write both.`);o.set(g.name,b),l.push(g)},"collect");return O.parseUI(ce.ui,p("voice")),ue&&O.parseUI(ue.ui,p("effect")),l}setupWamEventHandler(){var g;if(!this.wamInfo)return;let{moduleId:l,instanceId:o}=this.wamInfo,{webAudioModules:p}=globalThis,b=p.getModuleScope(l),v=(g=b==null?void 0:b.paramMgrProcessors)==null?void 0:g[o];v&&(v.handleEvent||(v.handleEvent=P=>{P.type==="wam-midi"&&this.atTime(P,()=>this.midiMessage(P.data.bytes))}))}messageFrame(l){let o=Number.isFinite(l.frame)?l.frame:Number.isFinite(l.time)?l.time*r:null;return o===null?null:Math.round(o)}atTime(l,o){let p=this.messageFrame(l);if(p===null){o();return}let b={frame:p,seq:this.fEventSeq++,channel:c(l),apply:d(()=>{try{o()}catch(g){console.error(`Faust: a message timed for frame ${p} threw and was dropped`,g)}},"apply")},v=this.fEventQueue.length;for(;v>0&&this.fEventQueue[v-1].frame>p;)v--;this.fEventQueue.splice(v,0,b)}flushEvents(){this.fEventQueue.length=0;for(let l of this.fBlockEvents)l.seq>=0&&(l.apply=m)}flushChannelEvents(l){let o=this.fEventQueue,p=0;for(let b=0;b<o.length;b++)o[b].channel!==l&&(o[p++]=o[b]);o.length=p;for(let b of this.fBlockEvents)b.seq>=0&&b.channel===l&&(b.apply=m)}acceptsMidiChannel(l){let o=this.fDSPCode.getMidiChannel();return o===0||l===o-1}isPanic(l){return l===120||l===123}collectAutomation(l,o,p){let b=this.fChangedFrames;b.length=0;let v=this.paramValuesCache[l];for(let F=0;F<o.length;F++)o[F]!==v&&(v=o[F],b.push(F));if(b.length===0)return;let g=b.length>S?H:1;for(let F=0;F<b.length;F+=g){let j=b[F];p.push(this.paramEvent(l,o[j],j))}let P=b.length-1;if(P%g){let F=b[P];p.push(this.paramEvent(l,o[F],F))}}paramEvent(l,o,p){return{frame:p,seq:h,apply:d(()=>this.setParamValue(l,o),"apply")}}collectEvents(l,o){let p=this.fBlockEvents;p.length=0;for(let g in l)this.collectAutomation(g,l[g],p);if(this.fCommunicator.getNewAccDataAvailable()){let g=this.fCommunicator.getAcc();if(g){this.fCommunicator.setNewAccDataAvailable(!1);let{invert:P,...F}=g;p.push({frame:0,seq:f,apply:d(()=>this.propagateAcc(F,P),"apply")})}}if(this.fCommunicator.getNewGyrDataAvailable()){let g=this.fCommunicator.getGyr();g&&(this.fCommunicator.setNewGyrDataAvailable(!1),p.push({frame:0,seq:f,apply:d(()=>this.propagateGyr(g),"apply")}))}let b=o+i,v=0;for(;this.fEventQueue.length&&this.fEventQueue[0].frame<b;){let g=this.fEventQueue.shift();g.frame=Math.max(0,g.frame-o),g.seq=v++,p.push(g)}return p.length>1&&p.sort((g,P)=>g.frame-P.frame||g.seq-P.seq),p}process(l,o,p){let b=this.collectEvents(p,a.currentFrame);return this.fDSPCode.compute(l[0],o[0],b)}handleMessageAux(l){let o=l.data;switch(o.type){case"midi":{this.atTime(o,()=>{let p=o.data[0]&15;o.data[0]>>4===11&&this.isPanic(o.data[1])&&this.acceptsMidiChannel(p)&&this.flushChannelEvents(p),this.midiMessage(o.data)});break}case"ctrlChange":{this.atTime(o,()=>{this.isPanic(o.data[1])&&this.flushChannelEvents(o.data[0]),this.ctrlChange(o.data[0],o.data[1],o.data[2])});break}case"midiChannel":{this.fDSPCode.setMidiChannel(o.data);break}case"pitchWheel":{this.atTime(o,()=>this.pitchWheel(o.data[0],o.data[1]));break}case"keyOn":{this.atTime(o,()=>this.keyOn(o.data[0],o.data[1],o.data[2]));break}case"keyOff":{this.atTime(o,()=>this.keyOff(o.data[0],o.data[1],o.data[2]));break}case"param":{this.atTime(o,()=>this.setParamValue(o.data.path,o.data.value));break}case"setPlotHandler":{o.data?this.fDSPCode.setPlotHandler((p,b,v)=>this.port.postMessage({type:"plot",value:p,index:b,events:v})):this.fDSPCode.setPlotHandler(null);break}case"setNonFiniteHandler":{this.fDSPCode.setNonFiniteHandler(o.data?()=>this.port.postMessage({type:"nonfinite"}):null);break}case"setupWamEventHandler":{this.setupWamEventHandler();break}case"init":{this.fDSPCode.init();break}case"instanceInit":{this.fDSPCode.instanceInit();break}case"instanceClear":{this.flushEvents(),this.fDSPCode.instanceClear();break}case"instanceConstants":{this.fDSPCode.instanceConstants();break}case"instanceResetUserInterface":{this.fDSPCode.instanceResetUserInterface();break}case"start":{this.fDSPCode.start();break}case"stop":{this.flushEvents(),this.fDSPCode.stop();break}case"destroy":{this.flushEvents(),this.port.close(),this.fDSPCode.destroy();break}default:break}}setParamValue(l,o){this.fNodeWrite=!0,this.fDSPCode.setParamValue(l,o),this.fNodeWrite=!1,this.paramValuesCache[l]=o}midiMessage(l){this.fDSPCode.midiMessage(l)}ctrlChange(l,o,p){this.fDSPCode.ctrlChange(l,o,p)}pitchWheel(l,o){this.fDSPCode.pitchWheel(l,o)}keyOn(l,o,p){this.fDSPCode.keyOn(l,o,p)}keyOff(l,o,p){this.fDSPCode.keyOff(l,o,p)}propagateAcc(l,o=!1){this.fDSPCode.propagateAcc(l,o)}propagateGyr(l){this.fDSPCode.propagateGyr(l)}};d(Q,"FaustAudioWorkletProcessor");let _=Q,Y=class Y extends _{constructor(l){super(l);this.handleMessageAux=d(l=>{super.handleMessageAux(l)},"handleMessageAux");let{FaustMonoWebAudioDsp:o}=M,{factory:p,sampleSize:b}=l.processorOptions,v=C.createSyncMonoDSPInstance(p);this.fDSPCode=new o(v,r,b,128,p.soundfiles),this.port.addEventListener("message",this.handleMessageAux),this.port.start(),this.fDSPCode.setOutputParamHandler((g,P)=>this.port.postMessage({path:g,value:P,type:"out-param"})),this.fDSPCode.setInputParamHandler((g,P)=>this.port.postMessage({path:g,value:P,type:"in-param",fromNode:this.fNodeWrite})),this.fDSPCode.start()}};d(Y,"FaustMonoAudioWorkletProcessor");let G=Y,Z=class Z extends _{constructor(l){super(l);this.handleMessageAux=d(l=>{if(l.data.type==="allNotesOff"){this.flushEvents(),this.allNotesOff(l.data.data);return}super.handleMessageAux(l)},"handleMessageAux");let{FaustPolyWebAudioDsp:o}=M,{voiceFactory:p,mixerModule:b,voices:v,effectFactory:g,sampleSize:P,stopLevel:F}=l.processorOptions,j=C.createSyncPolyDSPInstance(p,b,v,g),de={...g==null?void 0:g.soundfiles,...p.soundfiles};this.fDSPCode=new o(j,r,P,128,de,F),this.port.addEventListener("message",this.handleMessageAux),this.port.start(),this.fDSPCode.setOutputParamHandler((R,ee)=>this.port.postMessage({path:R,value:ee,type:"out-param"})),this.fDSPCode.setInputParamHandler((R,ee)=>this.port.postMessage({path:R,value:ee,type:"in-param",fromNode:this.fNodeWrite})),this.fDSPCode.setActiveVoicesHandler(R=>this.port.postMessage({value:R,type:"active-voices"})),this.fDSPCode.start()}keyOn(l,o,p){this.fDSPCode.keyOn(l,o,p)}keyOff(l,o,p){this.fDSPCode.keyOff(l,o,p)}allNotesOff(l){this.fDSPCode.allNotesOff(l)}};d(Z,"FaustPolyAudioWorkletProcessor");let J=Z,pe=$?J:G;if(t){let A=T||U||($?"mydsp_poly":"mydsp"),k=globalThis;k.__faustRegisteredProcessors||(k.__faustRegisteredProcessors=new Set),k.__faustRegisteredProcessors.has(A)||(s(A,pe),k.__faustRegisteredProcessors.add(A))}return $?J:G},"getFaustAudioWorkletProcessor"),fe=ge;var se=class se{constructor(e){this.port=e,this.supportSharedArrayBuffer=!!globalThis.SharedArrayBuffer,this.byteLength=4*Uint8Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT}initializeBuffer(e){let t=0;this.uin8Invert=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewAccData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewGyrData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.f32Acc=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT,this.f32Gyr=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT}setNewAccDataAvailable(e){this.uin8NewAccData&&(this.uin8NewAccData[0]=+e)}getNewAccDataAvailable(){var e;return!!((e=this.uin8NewAccData)!=null&&e[0])}setNewGyrDataAvailable(e){this.uin8NewGyrData&&(this.uin8NewGyrData[0]=+e)}getNewGyrDataAvailable(){var e;return!!((e=this.uin8NewGyrData)!=null&&e[0])}setAcc({x:e,y:t,z:s},n=!1){if(!this.supportSharedArrayBuffer){let r={type:"acc",data:{x:e,y:t,z:s},invert:n};this.port.postMessage(r)}this.uin8NewAccData&&(this.uin8Invert[0]=+n,this.f32Acc[0]=e,this.f32Acc[1]=t,this.f32Acc[2]=s,this.uin8NewAccData[0]=1)}getAcc(){if(!this.uin8NewAccData)return;let e=!!this.uin8Invert[0],[t,s,n]=this.f32Acc;return{x:t,y:s,z:n,invert:e}}setGyr({alpha:e,beta:t,gamma:s}){if(!this.supportSharedArrayBuffer){let n={type:"gyr",data:{alpha:e,beta:t,gamma:s}};this.port.postMessage(n)}this.uin8NewGyrData&&(this.f32Gyr[0]=e,this.f32Gyr[1]=t,this.f32Gyr[2]=s,this.uin8NewGyrData[0]=1)}getGyr(){if(!this.uin8NewGyrData)return;let[e,t,s]=this.f32Gyr;return{alpha:e,beta:t,gamma:s}}};d(se,"FaustAudioWorkletCommunicator");var te=se;var ne=class ne extends te{constructor(e){if(super(e),this.supportSharedArrayBuffer)this.port.addEventListener("message",t=>{let{data:s}=t;s.type==="initSab"&&this.initializeBuffer(s.sab)});else{let t=new ArrayBuffer(this.byteLength);this.initializeBuffer(t),this.port.addEventListener("message",s=>{let n=s.data;switch(n.type){case"acc":{this.setAcc(n.data,n.invert);break}case"gyr":{this.setGyr(n.data);break}default:break}})}}};d(ne,"FaustAudioWorkletProcessorCommunicator");var q=ne;var re=class re{constructor(e){this.fExports=e}compute(e,t,s,n){this.fExports.compute(e,t,s,n)}getNumInputs(e){return this.fExports.getNumInputs(e)}getNumOutputs(e){return this.fExports.getNumOutputs(e)}getParamValue(e,t){return this.fExports.getParamValue(e,t)}getSampleRate(e){return this.fExports.getSampleRate(e)}init(e,t){this.fExports.init(e,t)}instanceClear(e){this.fExports.instanceClear(e)}instanceConstants(e,t){this.fExports.instanceConstants(e,t)}instanceInit(e,t){this.fExports.instanceInit(e,t)}instanceResetUserInterface(e){this.fExports.instanceResetUserInterface(e)}prepare(e,t,s,n){var r,a,i;return(i=(a=(r=this.fExports).prepare)==null?void 0:a.call(r,e,t,s,n))!=null?i:0}setParamValue(e,t,s){this.fExports.setParamValue(e,t,s)}};d(re,"FaustDspInstance");var z=re;var ie=class ie{static createWasmImport(e){return{env:{memory:e||new WebAssembly.Memory({initial:100}),memoryBase:0,tableBase:0,_abs:Math.abs,_acosf:Math.acos,_asinf:Math.asin,_atanf:Math.atan,_atan2f:Math.atan2,_ceilf:Math.ceil,_cosf:Math.cos,_expf:Math.exp,_floorf:Math.floor,_fmodf:d((t,s)=>t%s,"_fmodf"),_logf:Math.log,_log10f:Math.log10,_max_f:Math.max,_min_f:Math.min,_remainderf:d((t,s)=>t-Math.round(t/s)*s,"_remainderf"),_powf:Math.pow,_roundf:Math.round,_sinf:Math.sin,_sqrtf:Math.sqrt,_tanf:Math.tan,_acoshf:Math.acosh,_asinhf:Math.asinh,_atanhf:Math.atanh,_coshf:Math.cosh,_sinhf:Math.sinh,_tanhf:Math.tanh,_isnanf:Number.isNaN,_isinff:d(t=>!isFinite(t),"_isinff"),_copysignf:d((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysignf"),_acos:Math.acos,_asin:Math.asin,_atan:Math.atan,_atan2:Math.atan2,_ceil:Math.ceil,_cos:Math.cos,_exp:Math.exp,_floor:Math.floor,_fmod:d((t,s)=>t%s,"_fmod"),_log:Math.log,_log10:Math.log10,_max_:Math.max,_min_:Math.min,_remainder:d((t,s)=>t-Math.round(t/s)*s,"_remainder"),_pow:Math.pow,_round:Math.round,_sin:Math.sin,_sqrt:Math.sqrt,_tan:Math.tan,_acosh:Math.acosh,_asinh:Math.asinh,_atanh:Math.atanh,_cosh:Math.cosh,_sinh:Math.sinh,_tanh:Math.tanh,_isnan:Number.isNaN,_isinf:d(t=>!isFinite(t),"_isinf"),_copysign:d((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysign"),table:new WebAssembly.Table({initial:0,element:"anyfunc"})}}}static createWasmMemoryPoly(e,t,s,n,r){let a=Math.max(4,e),i=t,u=d(f=>{let m=65536;for(;m<f;)m*=2;return m},"pow2limit"),c=n?n.size:0,h=u(c+s.size*a+(s.inputs+s.outputs*2)*(i+r*t))/65536;return h=Math.max(2,h),new WebAssembly.Memory({initial:h})}static createWasmMemoryMono(e,t,s){let n=e,r=(t.size+(t.inputs+t.outputs)*(n+s*e))/65536;return new WebAssembly.Memory({initial:r*2})}static createMonoDSPInstanceAux(e,t,s=null){let n=e.exports,r=new z(n);return{memory:s||e.exports.memory,api:r,json:t}}static createMemoryMono(e){let t=JSON.parse(e.json),s=t.compile_options.match("-double")?8:4;return this.createWasmMemoryMono(s,t,8192)}static createMemoryPoly(e,t,s){let n=JSON.parse(t.json),r=s&&s.json?JSON.parse(s.json):null,a=n.compile_options.match("-double")?8:4;return this.createWasmMemoryPoly(e,a,n,r,8192)}static createMixerAux(e,t){let s={imports:{print:console.log},memory:{memory:t}};return new WebAssembly.Instance(e,s).exports}static async loadDSPFactory(e,t){let s=await fetch(e);if(!s.ok)throw new Error(`=> exception raised while running loadDSPFactory, file not found: ${e}`);let n=await s.arrayBuffer(),r=await WebAssembly.compile(n),i=await(await fetch(t)).text(),h=JSON.parse(i).compile_options.indexOf("wasm-e")!==-1;return{cfactory:0,code:new Uint8Array(n),module:r,json:i,poly:h}}static async loadDSPMixer(e,t){let s=null;return t?s=new Uint8Array(t.readFile(e,{encoding:"binary"})):s=await(await fetch(e)).arrayBuffer(),WebAssembly.compile(s)}static async createAsyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=await WebAssembly.instantiate(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=await WebAssembly.instantiate(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static createSyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=new WebAssembly.Instance(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=new WebAssembly.Instance(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static async createAsyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),i=(await WebAssembly.instantiate(e.module,this.createWasmImport(r))).exports,u=new z(i),c=this.createMixerAux(t,r);if(n){let f=(await WebAssembly.instantiate(n.module,this.createWasmImport(r))).exports,m=new z(f);return{memory:r,voices:s,voiceAPI:u,effectAPI:m,mixerAPI:c,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:u,mixerAPI:c,voiceJSON:e.json}}static createSyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),i=new WebAssembly.Instance(e.module,this.createWasmImport(r)).exports,u=new z(i),c=this.createMixerAux(t,r);if(n){let f=new WebAssembly.Instance(n.module,this.createWasmImport(r)).exports,m=new z(f);return{memory:r,voices:s,voiceAPI:u,effectAPI:m,mixerAPI:c,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:u,mixerAPI:c,voiceJSON:e.json}}};d(ie,"FaustWasmInstantiator");var ae=ie,le=ae;function ye(M,e,t){if(e===t||M.length===0)return M;let s=t/e,n=Math.min(1,s)*.97,r=32/n,a=8.6,i=d(h=>{let f=1,m=1;for(let S=1;S<64&&(m*=h/(2*S)*(h/(2*S)),f+=m,!(m<1e-17*f));S++);return f},"bessel"),u=i(a),c=new Float32Array(Math.ceil(M.length*s));for(let h=0;h<c.length;h++){let f=h/s,m=Math.max(0,Math.ceil(f-r)),S=Math.min(M.length-1,Math.floor(f+r)),H=0;for(let O=m;O<=S;O++){let C=Math.PI*n*(f-O),D=(f-O)/r;Math.abs(D)>=1||(H+=M[O]*(C===0?1:Math.sin(C)/C)*i(a*Math.sqrt(1-D*D))/u)}c[h]=H*n}return c}d(ye,"resample");function he(M,e,t,s){let n=new Float64Array(e*t);if(!M||M.audioBuffer.length===0)return n;let r=M.sampleRate/s,a=Math.max(1,Math.min(t,Math.floor(s/1e3))),i=M.audioBuffer.map(u=>ye(u,M.sampleRate,s));for(let u=0;u<e;u++){let c=i[u%i.length],h=Math.min(c.length,t);for(let f=0;f<h;f++){let m=f-(t-a),S=c.length>t&&m>=0?.5*(1+Math.cos(Math.PI*(m+1)/a)):1;n[u*t+f]=c[f]*r*S}}return n}d(he,"convolveCoefficients");var y=class y{static convertToAxis(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;default:return console.error("Error: Axis not found value: "+e),0}}static convertToCurve(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;case 3:return 3;default:return console.error("Error: Curve not found value: "+e),0}}static get Range(){return this._Range||(this._Range=class{constructor(e,t){this.fLo=Math.min(e,t),this.fHi=Math.max(e,t)}clip(e){return e<this.fLo?this.fLo:e>this.fHi?this.fHi:e}}),this._Range}static get Interpolator(){return this._Interpolator||(this._Interpolator=class{constructor(e,t,s,n){this.fRange=new y.Range(e,t),t!==e?(this.fCoef=(n-s)/(t-e),this.fOffset=s-e*this.fCoef):(this.fCoef=0,this.fOffset=(s+n)/2)}returnMappedValue(e){let t=this.fRange.clip(e);return this.fOffset+t*this.fCoef}getLowHigh(e,t){return{amin:this.fRange.fLo,amax:this.fRange.fHi}}}),this._Interpolator}static get Interpolator3pt(){return this._Interpolator3pt||(this._Interpolator3pt=class{constructor(e,t,s,n,r,a){this.fSegment1=new y.Interpolator(e,t,n,r),this.fSegment2=new y.Interpolator(t,s,r,a),this.fMid=t}returnMappedValue(e){return e<this.fMid?this.fSegment1.returnMappedValue(e):this.fSegment2.returnMappedValue(e)}getMappingValues(e,t,s){let n=this.fSegment1.getLowHigh(e,t),r=this.fSegment2.getLowHigh(t,s);return{amin:n.amin,amid:r.amin,amax:r.amax}}}),this._Interpolator3pt}static get UpConverter(){return this._UpConverter||(this._UpConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,n,r,a),this.fF2A=new y.Interpolator3pt(n,r,a,e,t,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,n,r,a),this.fF2A=new y.Interpolator3pt(n,r,a,e,t,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpConverter}static get DownConverter(){return this._DownConverter||(this._DownConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,a,r,n),this.fF2A=new y.Interpolator3pt(n,r,a,s,t,e)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,a,r,n),this.fF2A=new y.Interpolator3pt(n,r,a,s,t,e)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownConverter}static get UpDownConverter(){return this._UpDownConverter||(this._UpDownConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,n,a,n),this.fF2A=new y.Interpolator(n,a,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,n,a,n),this.fF2A=new y.Interpolator(n,a,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpDownConverter}static get DownUpConverter(){return this._DownUpConverter||(this._DownUpConverter=class{constructor(e,t,s,n,r,a){this.fActive=!0;this.fA2F=new y.Interpolator3pt(e,t,s,a,n,a),this.fF2A=new y.Interpolator(n,a,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,a){this.fA2F=new y.Interpolator3pt(e,t,s,a,n,a),this.fF2A=new y.Interpolator(n,a,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownUpConverter}static buildHandler(e,t,s,n,r,a,i){switch(e){case 0:return new y.UpConverter(t,s,n,r,a,i);case 1:return new y.DownConverter(t,s,n,r,a,i);case 2:return new y.UpDownConverter(t,s,n,r,a,i);case 3:return new y.DownUpConverter(t,s,n,r,a,i);default:return new y.UpConverter(t,s,n,r,a,i)}}};d(y,"FaustSensors");var V=y;function E(...M){w.gDebug&&console.log(...M)}d(E,"debugLog");var oe=class oe{constructor(e,t){this.memory=e,this.allocatedBytes=t}alloc(e){let t=this.allocatedBytes+7&-8,s=t+e,n=this.memory.buffer.byteLength;if(s>n){let r=Math.ceil((s-n)/65536);E(`GROW: ${r} pages`),this.memory.grow(r)}return this.allocatedBytes=s,t}getBuffer(){return this.memory.buffer}getInt32Array(){return new Int32Array(this.memory.buffer)}getInt64Array(){return new BigInt64Array(this.memory.buffer)}getFloat32Array(){return new Float32Array(this.memory.buffer)}getFloat64Array(){return new Float64Array(this.memory.buffer)}};d(oe,"WasmAllocator");var K=oe,N=class N{static get MAX_SOUNDFILE_PARTS(){return 256}static get MAX_CHAN(){return 64}static get BUFFER_SIZE(){return 1024}static get SAMPLE_RATE(){return 44100}constructor(e,t,s,n,r,a){this.fSampleSize=t,this.fIntSize=this.fSampleSize,this.fPtrSize=4,this.fAllocator=e,E(`Soundfile constructor: curChan: ${s}, length: ${n}, totalParts: ${a}`),this.fPtr=e.alloc(4*this.fPtrSize+12),this.fLength=e.alloc(N.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fSR=e.alloc(N.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fOffset=e.alloc(N.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fBuffers=this.allocBuffers(s,n);let i=this.fAllocator.getInt32Array();i[this.fPtr>>2]=this.fBuffers,i[this.fPtr+this.fPtrSize>>2]=this.fLength,i[this.fPtr+2*this.fPtrSize>>2]=this.fSR,i[this.fPtr+3*this.fPtrSize>>2]=this.fOffset,i[this.fPtr+4*this.fPtrSize>>2]=s,i[this.fPtr+4*this.fPtrSize+4>>2]=a,i[this.fPtr+4*this.fPtrSize+8>>2]=this.fSampleSize===8?1:0;for(let u=0;u<s;u++){let c=i[(this.fBuffers>>2)+u];E(`allocBuffers AFTER: ${u} - ${c}`)}}allocBuffers(e,t){let s=this.fAllocator.alloc(e*this.fPtrSize);E(`allocBuffers buffers: ${s}`);for(let n=0;n<e;n++){let r=this.fAllocator.alloc(t*this.fSampleSize),a=this.fAllocator.getInt32Array();a[(s>>2)+n]=r}return s}copyToOut(e,t,s,n){if(this.fIntSize===4){let r=this.fAllocator.getInt32Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=n.audioBuffer[0].length,r[(this.fSR>>Math.log2(this.fIntSize))+e]=n.sampleRate,r[(this.fOffset>>Math.log2(this.fIntSize))+e]=s}else{let r=this.fAllocator.getInt64Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(n.audioBuffer[0].length),r[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(n.sampleRate),r[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(s)}E(`copyToOut: part: ${e}, maxChannels: ${t}, offset: ${s}, buffer: ${n}`),this.fSampleSize===8?this.copyToOutReal64(t,s,n):this.copyToOutReal32(t,s,n)}copyToOutReal32(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat32Array();for(let a=0;a<s.audioBuffer.length;a++){let i=s.audioBuffer[a],u=n[(this.fBuffers>>2)+a],c=u+t*this.fSampleSize>>Math.log2(this.fSampleSize),h=u+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize);E(`copyToOutReal32 begin: ${c}, end: ${h}, delta: ${h-c}`);let f=r.subarray(u+t*this.fSampleSize>>Math.log2(this.fSampleSize),u+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let m=0;m<i.length;m++)f[m]=i[m]}}copyToOutReal64(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat64Array();for(let a=0;a<s.audioBuffer.length;a++){let i=s.audioBuffer[a],u=n[(this.fBuffers>>2)+a],c=u+t*this.fSampleSize>>Math.log2(this.fSampleSize),h=u+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize);E(`copyToOutReal64 begin: ${c}, end: ${h}, delta: ${h-c}`);let f=r.subarray(u+t*this.fSampleSize>>Math.log2(this.fSampleSize),u+(t+i.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let m=0;m<i.length;m++)f[m]=i[m]}}emptyFile(e,t){if(this.fIntSize===4){let s=this.fAllocator.getInt32Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=N.BUFFER_SIZE,s[(this.fSR>>Math.log2(this.fIntSize))+e]=N.SAMPLE_RATE,s[(this.fOffset>>Math.log2(this.fIntSize))+e]=t}else{let s=this.fAllocator.getInt64Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(N.BUFFER_SIZE),s[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(N.SAMPLE_RATE),s[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(t)}return t+N.BUFFER_SIZE}displayMemory(e="",t=!1){console.log("Soundfile memory: "+e),console.log(`fPtr: ${this.fPtr}`),console.log(`fBuffers: ${this.fBuffers}`),console.log(`fLength: ${this.fLength}`),console.log(`fSR: ${this.fSR}`),console.log(`fOffset: ${this.fOffset}`);let s=this.fAllocator.getInt32Array();t&&console.log(`HEAP32: ${s}`),console.log(`HEAP32[this.fPtr >> 2]: ${s[this.fPtr>>2]}`),console.log(`HEAP32[(this.fPtr + ptrSize) >> 2]: ${s[this.fPtr+this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 2 * ptrSize) >> 2]: ${s[this.fPtr+2*this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 3 * ptrSize) >> 2]: ${s[this.fPtr+3*this.fPtrSize>>2]}`)}getPtr(){return this.fPtr}getHEAP32(){return this.fAllocator.getInt32Array()}getHEAPFloat32(){return this.fAllocator.getFloat32Array()}getHEAPFloat64(){return this.fAllocator.getFloat64Array()}};d(N,"Soundfile");var W=N,x=class x{constructor(e,t,s){this.fOutputHandler=null;this.fInputHandler=null;this.fComputeHandler=null;this.fNonFiniteHandler=null;this.fNonFiniteReported=!1;this.fPlotHandler=null;this.fCachedEvents=[];this.fBufferNum=0;this.fInChannels=[];this.fOutChannels=[];this.fOutputsTimer=5;this.fInputsItems=[];this.fOutputsItems=[];this.fDescriptor=[];this.fSoundfiles=[];this.fSoundfileBuffers={};this.fConvolves=[];this.fInBase=[];this.fOutBase=[];this.fPitchwheelLabel=[];this.fCtrlLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOnLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOffLabel=new Array(128).fill(null).map(()=>[]);this.fMidiChannel=0;this.fPathTable={};this.fUnknownPaths=new Set;this.fUICallback=d(e=>{var t,s,n;if(e.type==="hbargraph"||e.type==="vbargraph"){let r=d(a=>{this.fPathTable[a]===void 0&&(this.fPathTable[a]=e.index)},"registerPath");this.fOutputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label)}else if(e.type==="vslider"||e.type==="hslider"||e.type==="button"||e.type==="checkbox"||e.type==="nentry"){let r=d(u=>{this.fPathTable[u]===void 0&&(this.fPathTable[u]=e.index)},"registerPath");if(this.fInputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label),this.fDescriptor.push(e),!e.meta)return;let a=(t=e.min)!=null?t:0,i=(s=e.max)!=null?s:1;e.meta.forEach(u=>{let{midi:c,acc:h,gyr:f}=u;if(c){let m=c.trim();if(m==="pitchwheel"){let S=m.match(/^pitchwheel\\s(\\d+)/);S?this.fPitchwheelLabel.push({path:e.address,chan:parseInt(S[1]),min:a,max:i}):this.fPitchwheelLabel.push({path:e.address,chan:0,min:a,max:i})}else{let S=m.match(/^ctrl\\s(\\d+)\\s(\\d+)/),H=m.match(/^ctrl\\s(\\d+)/),O=m.match(/^key\\s+(\\d+)(?:\\s+(\\d+))?$/),C=m.match(/^keyon\\s+(\\d+)(?:\\s+(\\d+))?$/),D=m.match(/^keyoff\\s+(\\d+)(?:\\s+(\\d+))?$/);if(S)this.fCtrlLabel[parseInt(S[1])].push({path:e.address,chan:parseInt(S[2]),min:a,max:i});else if(H)this.fCtrlLabel[parseInt(H[1])].push({path:e.address,chan:0,min:a,max:i});else if(O){let T=parseInt(O[1]),U=O[2]?parseInt(O[2]):0;this.fMidiKeyLabel[T].push({path:e.address,chan:U,min:a,max:i})}else if(C){let T=parseInt(C[1]),U=C[2]?parseInt(C[2]):0;this.fMidiKeyOnLabel[T].push({path:e.address,chan:U,min:a,max:i})}else if(D){let T=parseInt(D[1]),U=D[2]?parseInt(D[2]):0;this.fMidiKeyOffLabel[T].push({path:e.address,chan:U,min:a,max:i})}}}if(h){let m=h.trim().split(" ").map(Number);this.setupAccHandler(e.address,V.convertToAxis(m[0]),V.convertToCurve(m[1]),m[2],m[3],m[4],e.min,e.init,e.max)}if(f){let m=f.trim().split(" ").map(Number);this.setupGyrHandler(e.address,V.convertToAxis(m[0]),V.convertToCurve(m[1]),m[2],m[3],m[4],e.min,e.init,e.max)}})}else if(e.type==="soundfile")this.fSoundfiles.push({name:e.label,url:e.url,index:e.index,basePtr:-1});else if(e.type==="convolve"){let r=(n=e.meta)==null?void 0:n.find(a=>a.clock_ratio);this.fConvolves.push({paths:[e.address,e.shortname,e.label],files:x.splitSoundfileNames(e.url),channels:e.channels,length:e.length,dataBytes:e.data_bytes,index:e.index,ratio:r?Number(r.clock_ratio):1,data:0,current:0})}},"fUICallback");this.fProcessing=!1;this.fDestroyed=!1;this.fFirstCall=!0;this.fBufferSize=t,this.fPtrSize=e,this.fSampleSize=e,this.fSoundfileBuffers=s,this.fAcc={x:[],y:[],z:[]},this.fGyr={x:[],y:[],z:[]}}warnUnknownPath(e,t){this.fUnknownPaths.has(e)||(this.fUnknownPaths.add(e),console.warn(`Faust: unknown parameter path "${e}", ${t}. Use getParams() for the list of valid paths.`))}renderBlock(e,t,s=this.fBufferSize){if(!e||e.length===0){s>0&&t(0,s);return}let n=0;for(let r=0;r<e.length;r++){let a=e[r],i=Math.min(Math.max(a.frame,0),s);i>n&&(t(n,i-n),n=i),a.apply()}n<s&&t(n,s-n)}applyEvents(e){if(e)for(let t=0;t<e.length;t++)e[t].apply()}setInputOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t}setBufferOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t;for(let s=0;s<this.fOutBase.length;s++)this.fHEAP32[(this.fAudioOutputs>>2)+s]=this.fOutBase[s]+t}static remap(e,t,s,n,r){return(e-t)/(s-t)*(r-n)+n}static parseUI(e,t){e.forEach(s=>this.parseGroup(s,t))}static parseGroup(e,t){e.items&&this.parseItems(e.items,t)}static parseItems(e,t){e.forEach(s=>this.parseItem(s,t))}static parseItem(e,t){e.type==="vgroup"||e.type==="hgroup"||e.type==="tgroup"?this.parseItems(e.items,t):t(e)}static splitSoundfileNames(e){return e.replace(/^\\{|\\}$/g,"").split(";").map(s=>s.length<=2?"":s.substring(1,s.length-1)).map(s=>s.trim()).filter(s=>s.length>0)}get hasAccInput(){return this.fAcc.x.length+this.fAcc.y.length+this.fAcc.z.length>0}propagateAcc(e,t=!1){let{x:s,y:n,z:r}=e;t?(s!==null&&this.fAcc.x.forEach(a=>a(-s)),n!==null&&this.fAcc.y.forEach(a=>a(-n)),r!==null&&this.fAcc.z.forEach(a=>a(-r))):(s!==null&&this.fAcc.x.forEach(a=>a(s)),n!==null&&this.fAcc.y.forEach(a=>a(n)),r!==null&&this.fAcc.z.forEach(a=>a(r)))}get hasGyrInput(){return this.fGyr.x.length+this.fGyr.y.length+this.fGyr.z.length>0}propagateGyr(e){let{alpha:t,beta:s,gamma:n}=e;t!==null&&this.fGyr.x.forEach(r=>r(t)),s!==null&&this.fGyr.y.forEach(r=>r(s)),n!==null&&this.fGyr.z.forEach(r=>r(n))}setupAccHandler(e,t,s,n,r,a,i,u,c){let h=V.buildHandler(s,n,r,a,i,u,c);switch(t){case 0:this.fAcc.x.push(f=>this.setParamValue(e,h.uiToFaust(f)));break;case 1:this.fAcc.y.push(f=>this.setParamValue(e,h.uiToFaust(f)));break;case 2:this.fAcc.z.push(f=>this.setParamValue(e,h.uiToFaust(f)));break}}setupGyrHandler(e,t,s,n,r,a,i,u,c){let h=V.buildHandler(s,n,r,a,i,u,c);switch(t){case 0:this.fGyr.x.push(f=>this.setParamValue(e,h.uiToFaust(f)));break;case 1:this.fGyr.y.push(f=>this.setParamValue(e,h.uiToFaust(f)));break;case 2:this.fGyr.z.push(f=>this.setParamValue(e,h.uiToFaust(f)));break}}static extractUrlsFromMeta(e){let t=e.meta.find(s=>s.soundfiles!==void 0);return t?t.soundfiles.split(";").filter(s=>s!==""):[]}loadSoundfile(e,t,s,n){E(`Soundfile ${s} paths: ${n}`);let r=x.splitSoundfileNames(n),a=this.fSoundfiles.find(i=>i.url===n);if(!a)throw new Error(`Soundfile with ${n} cannot be found !}`);if(a.basePtr!==-1){let i=e.getInt32Array();E(`Soundfile CACHE ${n}} : ${s} loaded at ${a.basePtr} in wasm memory with index ${a.index}`),i[t+a.index>>2]=a.basePtr}else{let i=this.createSoundfile(e,r,this.fSoundfileBuffers);if(i){let u=i.getHEAP32();a.basePtr=i.getPtr(),E(`Soundfile ${s} loaded at ${a.basePtr} in wasm memory with index ${a.index}`),u[t+a.index>>2]=a.basePtr}else console.log(`Soundfile ${s} for ${n} cannot be created !}`)}}createSoundfile(e,t,s,n){let r=1,a=0;for(let c of t){let h=0,f=0,m=s==null?void 0:s[c];m?(h=m.audioBuffer.length,f=m.audioBuffer[0].length):(f=W.BUFFER_SIZE,h=1),r=Math.max(r,h),a+=f}a+=(W.MAX_SOUNDFILE_PARTS-t.length)*W.BUFFER_SIZE;let i=new W(e,this.fSampleSize,r,a,r,t.length),u=0;for(let c=0;c<t.length;c++){let h=t[c],f=s==null?void 0:s[h];f?(i.copyToOut(c,r,u,f),u+=f.audioBuffer[0].length):u=i.emptyFile(c,u)}for(let c=t.length;c<W.MAX_SOUNDFILE_PARTS;c++)u=i.emptyFile(c,u);return i}initSoundfileMemory(e,t){for(let{name:s,url:n}of this.fSoundfiles)this.loadSoundfile(e,t,s,n)}prepareConvolves(e,t,s,n,r){for(let a of e){let{channels:i,length:u,dataBytes:c,files:h}=a,f=t.alloc(8*i*u),m=t.alloc(c*h.length+56);a.data=m+63&-64,h.forEach((S,H)=>{var C,D;if(new Float64Array(s.buffer,f,i*u).set(he((C=this.fSoundfileBuffers)==null?void 0:C[S],i,u,r*a.ratio)),!((D=n.prepare)==null?void 0:D.call(n,0,a.index,f,a.data+H*c)))throw new Error(`Response ${S} cannot be prepared !`)})}}installConvolves(e,t,s){if(e.length===0)return;let n=new Int32Array(t.buffer);for(let{index:r,data:a,files:i,current:u}of e)n.set([u,i.length,a],s+r>>2)}findConvolve(e){return this.fConvolves.find(t=>t.paths.includes(e))}updateOutputs(){this.fOutputsItems.length>0&&this.fOutputHandler&&this.fOutputsTimer--===0&&(this.fOutputsTimer=5,this.fOutputsItems.forEach(e=>{var t;return(t=this.fOutputHandler)==null?void 0:t.call(this,e,this.getParamValue(e))}))}metadata(e){this.fJSONDsp.meta&&this.fJSONDsp.meta.forEach(t=>e(Object.keys(t)[0],t[Object.keys(t)[0]]))}compute(e,t,s,n){return!1}static growMemoryTo(e,t){let s=e.buffer.byteLength;t>s&&e.grow(Math.ceil((t-s)/65536))}blockFrames(e){if(e===void 0)return this.fBufferSize;if(!Number.isInteger(e)||e<0||e>this.fBufferSize)throw new RangeError(`compute: count must be a whole number of frames in [0, ${this.fBufferSize}], not ${e}`);return e}setOutputParamHandler(e){this.fOutputHandler=e}getOutputParamHandler(){return this.fOutputHandler}callOutputParamHandler(e,t){this.fOutputHandler&&this.fOutputHandler(e,t)}setInputParamHandler(e){this.fInputHandler=e}getInputParamHandler(){return this.fInputHandler}callInputParamHandler(e,t){this.fInputHandler&&this.fInputHandler(e,t)}setComputeHandler(e){this.fComputeHandler=e}getComputeHandler(){return this.fComputeHandler}setPlotHandler(e){this.fPlotHandler=e}getPlotHandler(){return this.fPlotHandler}setNonFiniteHandler(e){this.fNonFiniteHandler=e}getNonFiniteHandler(){return this.fNonFiniteHandler}clearNonFinite(){if(!this.fNonFiniteHandler)return;let e=!1,t=this.getNumOutputs();for(let s=0;s<t;s++){let n=this.fOutChannels[s],r=0;for(let a=0;a<n.length;a++)r+=n[a];if(r-r!==0)for(let a=0;a<n.length;a++){let i=n[a];i-i!==0&&(n[a]=0,e=!0)}}e&&!this.fNonFiniteReported&&(this.fNonFiniteReported=!0,this.fNonFiniteHandler())}getNumInputs(){return-1}getNumOutputs(){return-1}static parseMidiChannel(e){if(!e)return 0;let t,s="";for(let r of e)if(typeof r.options=="string"){let a=r.options.match(/\\[midichannel:([^\\]]*)\\]/);a&&(t=a[1],s="[midichannel] option")}if(t===void 0)for(let r of e)typeof r.midichannel=="string"&&(t=r.midichannel,s="midichannel metadata");if(t===void 0||t.trim()==="")return 0;let n=/^\\s*\\d+\\s*$/.test(t)?Number(t):NaN;return n>=0&&n<=16?n:(console.warn(`Faust: invalid MIDI channel \'${t}\' in ${s}: should be in 1..16, or 0 for all channels`),0)}setMidiChannel(e){this.fMidiChannel=Number.isInteger(e)&&e>=0&&e<=16?e:0}getMidiChannel(){return this.fMidiChannel}acceptMidiStatus(e){return this.fMidiChannel===0||e>=240||(e&15)===this.fMidiChannel-1}midiMessage(e){if(!this.acceptMidiStatus(e[0]))return;this.fPlotHandler&&this.fCachedEvents.push({data:e,type:"midi"});let t=e[0]>>4,s=e[0]&15,n=e[1],r=e[2];if(t===11)return this.ctrlChange(s,n,r);if(t===14)return this.pitchWheel(s,r*128+n);if(t===9)return r>0?this.keyOn(s,n,r):this.keyOff(s,n,r);if(t===8)return this.keyOff(s,n,r)}ctrlChange(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"ctrlChange",data:[e,t,s]}),this.fCtrlLabel[t].length&&this.fCtrlLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,x.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOn(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOn",data:[e,t,s]}),this.fMidiKeyOnLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,x.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,x.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOff(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOff",data:[e,t,s]}),this.fMidiKeyOffLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,x.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:a}=n;(a===0||e===a-1)&&(this.setParamValue(r,0),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}pitchWheel(e,t){this.fPlotHandler&&this.fCachedEvents.push({type:"pitchWheel",data:[e,t]}),this.fPitchwheelLabel.forEach(s=>{let{path:n,chan:r}=s;(r===0||e===r-1)&&(this.setParamValue(n,x.remap(t,0,16383,s.min,s.max)),this.fOutputHandler&&this.fOutputHandler(n,this.getParamValue(n)))})}setParamValue(e,t){}getParamValue(e){return 0}getParams(){return this.fInputsItems}getMeta(){return this.fJSONDsp}getJSON(){return JSON.stringify(this.getMeta())}getUI(){return this.fJSONDsp.ui}getDescriptors(){return this.fDescriptor}hasSoundfiles(){return this.fSoundfiles.length>0}startSensors(){this.startSensors()}stopSensors(){this.stopSensors()}init(){}instanceInit(){}instanceClear(){}instanceConstants(){}instanceResetUserInterface(){}start(){this.fProcessing=!0}stop(){this.fProcessing=!1}destroy(){this.fDestroyed=!0,this.fOutputHandler=null,this.fInputHandler=null,this.fComputeHandler=null,this.fPlotHandler=null}};d(x,"FaustBaseWebAudioDsp"),x.gDebug=!1;var w=x;var B=class B{constructor(e,t,s,n,r){this.fFreqLabel=[];this.fGateLabel=[];this.fGainLabel=[];this.fKeyLabel=[];this.fVelLabel=[];this.fCurNote=B.kFreeVoice;this.fNextNote=-1;this.fNextVel=-1;this.fChannel=0;this.fDate=0;this.fLevel=0;this.fDSP=e,this.fAPI=t,this.fSampleRate=r,this.init(r),this.extractPaths(s,n)}static get kActiveVoice(){return 0}static get kFreeVoice(){return-1}static get kReleaseVoice(){return-2}static get kLegatoVoice(){return-3}static get kNoVoice(){return-4}static get VOICE_STOP_LEVEL(){return 3162e-8}static midiToFreq(e){return 440*2**((e-69)/12)}static normalizeVelocity(e){return e/127}init(e){this.fAPI.init(this.fDSP,e)}instanceInit(){this.fAPI.instanceInit(this.fDSP,this.fSampleRate)}instanceClear(){this.fAPI.instanceClear(this.fDSP)}instanceConstants(){this.fAPI.instanceConstants(this.fDSP,this.fSampleRate)}instanceResetUserInterface(){this.fAPI.instanceResetUserInterface(this.fDSP)}extractPaths(e,t){e.forEach(s=>{s.endsWith("/gate")?this.fGateLabel.push(t[s]):s.endsWith("/freq")?this.fFreqLabel.push(t[s]):s.endsWith("/key")?this.fKeyLabel.push(t[s]):s.endsWith("/gain")?this.fGainLabel.push(t[s]):(s.endsWith("/vel")||s.endsWith("/velocity"))&&this.fVelLabel.push(t[s])})}keyOn(e,t,s=!1){s?(this.fNextNote=e,this.fNextVel=t):(this.fFreqLabel.forEach(n=>this.fAPI.setParamValue(this.fDSP,n,B.midiToFreq(e))),this.fGateLabel.forEach(n=>this.fAPI.setParamValue(this.fDSP,n,1)),this.fGainLabel.forEach(n=>this.fAPI.setParamValue(this.fDSP,n,B.normalizeVelocity(t))),this.fKeyLabel.forEach(n=>this.fAPI.setParamValue(this.fDSP,n,e)),this.fVelLabel.forEach(n=>this.fAPI.setParamValue(this.fDSP,n,t)),this.fCurNote=e)}keyOff(e=!1){this.fGateLabel.forEach(t=>this.fAPI.setParamValue(this.fDSP,t,0)),e?this.fCurNote=B.kFreeVoice:this.fCurNote=B.kReleaseVoice}computeLegato(e,t,s,n,r){let a=e>>1;this.fGateLabel.forEach(i=>this.fAPI.setParamValue(this.fDSP,i,0)),this.fAPI.compute(this.fDSP,a,t,s),this.keyOn(this.fNextNote,this.fNextVel),r==null||r(),this.fAPI.compute(this.fDSP,e-a,t,n)}compute(e,t,s){this.fAPI.compute(this.fDSP,e,t,s)}setParamValue(e,t){this.fAPI.setParamValue(this.fDSP,e,t)}getParamValue(e){return this.fAPI.getParamValue(this.fDSP,e)}};d(B,"FaustWebAudioDspVoice");var I=B,L=class L extends w{constructor(t,s,n,r,a,i=I.VOICE_STOP_LEVEL){super(n,r,a);this.fVoiceConvolves=0;this.fMixingBase=[];this.fStolen=[];this.fActiveVoices=0;this.fActiveVoicesHandler=null;this.fStopLevel=I.VOICE_STOP_LEVEL;this.fRenderSlice=d((t,s)=>{this.setBufferOffset(t),this.setMixingOffset(t,s),this.fVoiceTable.forEach(n=>{if(n.fCurNote===I.kFreeVoice||this.fStolen.length&&this.fStolen.indexOf(n)!==-1)return;n.compute(s,this.fAudioInputs,this.fAudioMixing);let r=this.fInstance.mixerAPI.mixCheckVoice(s,this.getNumOutputs(),this.fAudioMixing,this.fAudioOutputs);r>n.fLevel&&(n.fLevel=r)}),this.fInstance.effectAPI&&this.fInstance.effectAPI.compute(this.fEffect,s,this.fAudioOutputs,this.fAudioOutputs)},"fRenderSlice");this.fDate=0;this.fInstance=t,this.fSampleRate=s,typeof i=="number"&&i>0&&i<=.01?this.fStopLevel=i:console.warn(`Invalid stop level ${i}, using default`),this.fJSONDsp=JSON.parse(this.fInstance.voiceJSON),this.fMidiChannel=w.parseMidiChannel(this.fJSONDsp.meta),this.fJSONEffect=this.fInstance.effectAPI&&this.fInstance.effectJSON?JSON.parse(this.fInstance.effectJSON):null,w.parseUI(this.fJSONDsp.ui,this.fUICallback),this.fVoiceConvolves=this.fConvolves.length,this.fJSONEffect&&w.parseUI(this.fJSONEffect.ui,this.fUICallback),this.fEndMemory=this.initMemory(),this.fVoiceTable=[];for(let u=0;u<this.fInstance.voices;u++)this.fVoiceTable.push(new I(this.fJSONDsp.size*u,this.fInstance.voiceAPI,this.fInputsItems,this.fPathTable,s));if(this.fInstance.effectAPI&&this.fInstance.effectAPI.init(this.fEffect,s),this.fSoundfiles.length>0){let u=new K(this.fInstance.memory,this.fEndMemory);for(let c=0;c<this.fInstance.voices;c++)this.initSoundfileMemory(u,this.fJSONDsp.size*c)}if(this.fConvolves.length>0){let u=new K(this.fInstance.memory,this.fSoundfiles.length>0?this.fInstance.memory.buffer.byteLength:this.fEndMemory),{memory:c,voiceAPI:h,effectAPI:f}=this.fInstance;this.prepareConvolves(this.fConvolves.slice(0,this.fVoiceConvolves),u,c,h,s),f&&this.prepareConvolves(this.fConvolves.slice(this.fVoiceConvolves),u,c,f,s),this.installAllConvolves()}}renderStolenVoices(t){let s=this.fStolen;s.length=0,this.fVoiceTable.forEach(n=>{n.fCurNote===I.kLegatoVoice&&(s.push(n),n.computeLegato(t,this.fAudioInputs,this.fAudioMixing,this.fAudioMixingHalf,()=>this.setInputOffset(t>>1)),this.setInputOffset(0),this.fInstance.mixerAPI.fadeOut(t>>1,this.getNumOutputs(),this.fAudioMixing),this.fadeIn(t-(t>>1),this.getNumOutputs(),this.fAudioMixingHalf),n.fLevel=this.fInstance.mixerAPI.mixCheckVoice(t,this.getNumOutputs(),this.fAudioMixing,this.fAudioOutputs))})}fadeIn(t,s,n){let r=Math.log2(this.fSampleSize),a=this.fHEAPF;for(let i=0;i<s;i++){let u=this.fHEAP32[(n>>2)+i]>>r;for(let c=0;c<t;c++)a[u+c]*=(c+1)/t}}setMixingOffset(t,s){let n=t*this.fSampleSize,r=(t+(s>>1))*this.fSampleSize;for(let a=0;a<this.fMixingBase.length;a++)this.fHEAP32[(this.fAudioMixing>>2)+a]=this.fMixingBase[a]+n,this.fHEAP32[(this.fAudioMixingHalf>>2)+a]=this.fMixingBase[a]+r}installAllConvolves(){let{memory:t,voices:s}=this.fInstance,n=this.fConvolves.slice(0,this.fVoiceConvolves);for(let r=0;r<s;r++)this.installConvolves(n,t,this.fJSONDsp.size*r);this.installConvolves(this.fConvolves.slice(this.fVoiceConvolves),t,this.fEffect)}init(){this.fVoiceTable.forEach(t=>t.init(this.fSampleRate)),this.fInstance.effectAPI&&this.fInstance.effectAPI.init(this.fEffect,this.fSampleRate),this.installAllConvolves()}instanceInit(){this.fVoiceTable.forEach(t=>t.instanceInit()),this.fInstance.effectAPI&&this.fInstance.effectAPI.instanceInit(this.fEffect,this.fSampleRate)}instanceClear(){this.fVoiceTable.forEach(t=>t.instanceClear()),this.fInstance.effectAPI&&this.fInstance.effectAPI.instanceClear(this.fEffect)}instanceConstants(){this.fVoiceTable.forEach(t=>t.instanceConstants()),this.fInstance.effectAPI&&this.fInstance.effectAPI.instanceConstants(this.fEffect,this.fSampleRate)}instanceResetUserInterface(){this.fVoiceTable.forEach(t=>t.instanceResetUserInterface()),this.fInstance.effectAPI&&this.fInstance.effectAPI.instanceResetUserInterface(this.fEffect)}initMemory(){this.fEffect=this.fJSONDsp.size*this.fInstance.voices;let t=this.fEffect+(this.fJSONEffect?this.fJSONEffect.size:0);this.fAudioInputs=t,this.fAudioOutputs=this.fAudioInputs+this.getNumInputs()*this.fPtrSize,this.fAudioMixing=this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize,this.fAudioMixingHalf=this.fAudioMixing+this.getNumOutputs()*this.fPtrSize;let s=this.fAudioMixingHalf+this.getNumOutputs()*this.fPtrSize,n=s+this.getNumInputs()*this.fBufferSize*this.fSampleSize,r=n+this.getNumOutputs()*this.fBufferSize*this.fSampleSize,a=r+this.getNumOutputs()*this.fBufferSize*this.fSampleSize;w.growMemoryTo(this.fInstance.memory,a);let i=this.fInstance.memory.buffer,u=new Int32Array(i),c=this.fSampleSize===4?new Float32Array(i):new Float64Array(i);if(this.getNumInputs()>0){for(let f=0;f<this.getNumInputs();f++)u[(this.fAudioInputs>>2)+f]=s+this.fBufferSize*this.fSampleSize*f;let h=u.subarray(this.fAudioInputs>>2,this.fAudioInputs+this.getNumInputs()*this.fPtrSize>>2);for(let f=0;f<this.getNumInputs();f++)this.fInChannels[f]=c.subarray(h[f]>>Math.log2(this.fSampleSize),h[f]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}if(this.getNumOutputs()>0){for(let f=0;f<this.getNumOutputs();f++)u[(this.fAudioOutputs>>2)+f]=n+this.fBufferSize*this.fSampleSize*f,u[(this.fAudioMixing>>2)+f]=r+this.fBufferSize*this.fSampleSize*f,u[(this.fAudioMixingHalf>>2)+f]=r+this.fBufferSize*this.fSampleSize*f+this.fBufferSize/2*this.fSampleSize;let h=u.subarray(this.fAudioOutputs>>2,this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize>>2);for(let f=0;f<this.getNumOutputs();f++)this.fOutChannels[f]=c.subarray(h[f]>>Math.log2(this.fSampleSize),h[f]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}this.fHEAP32=u,this.fInBase=[];for(let h=0;h<this.getNumInputs();h++)this.fInBase[h]=u[(this.fAudioInputs>>2)+h];this.fHEAPF=c,this.fOutBase=[],this.fMixingBase=[];for(let h=0;h<this.getNumOutputs();h++)this.fOutBase[h]=u[(this.fAudioOutputs>>2)+h],this.fMixingBase[h]=u[(this.fAudioMixing>>2)+h];return a}toString(){return`============== Poly Memory layout ==============\n        this.fBufferSize: ${this.fBufferSize}\n        this.fJSONDsp.size: ${this.fJSONDsp.size}\n        this.fAudioInputs: ${this.fAudioInputs}\n        this.fAudioOutputs: ${this.fAudioOutputs}\n        this.fAudioMixing: ${this.fAudioMixing}\n        this.fAudioMixingHalf: ${this.fAudioMixingHalf}`}allocVoice(t,s){return this.fVoiceTable[t].fDate=this.fDate++,this.fVoiceTable[t].fCurNote=s,t}getPlayingVoice(t,s){let n=I.kNoVoice,r=Number.MAX_VALUE;for(let a=0;a<this.fInstance.voices;a++){if(this.fVoiceTable[a].fChannel!==t)continue;let i=this.fVoiceTable[a].fCurNote,u=this.fVoiceTable[a].fNextNote;(i===s||i===I.kLegatoVoice&&u===s)&&this.fVoiceTable[a].fDate<r&&(r=this.fVoiceTable[a].fDate,n=a)}return n}getFreeVoice(){for(let a=0;a<this.fInstance.voices;a++)if(this.fVoiceTable[a].fCurNote===I.kFreeVoice)return this.allocVoice(a,I.kActiveVoice);let t=I.kNoVoice,s=I.kNoVoice,n=Number.MAX_VALUE,r=Number.MAX_VALUE;for(let a=0;a<this.fInstance.voices;a++)this.fVoiceTable[a].fCurNote===I.kReleaseVoice?this.fVoiceTable[a].fDate<n&&(n=this.fVoiceTable[a].fDate,t=a):this.fVoiceTable[a].fDate<r&&(r=this.fVoiceTable[a].fDate,s=a);return n!==Number.MAX_VALUE?(E(`Steal release voice : voice_date = ${this.fVoiceTable[t].fDate} voice = ${t}`),this.allocVoice(t,I.kLegatoVoice)):r!==Number.MAX_VALUE?(E(`Steal playing voice : voice_date = ${this.fVoiceTable[s].fDate} voice = ${s}`),this.allocVoice(s,I.kLegatoVoice)):I.kNoVoice}compute(t,s,n,r){if(this.fDestroyed)return!1;let a=this.blockFrames(r);if(this.fFirstCall&&(this.initMemory(),this.fFirstCall=!1),!this.fProcessing)return this.applyEvents(n),!0;if(this.getNumInputs()>0&&(!t||!t[0]||t[0].length===0))return this.applyEvents(n),!0;if(this.getNumOutputs()>0&&(!s||!s[0]||s[0].length===0))return this.applyEvents(n),!0;if(t!==void 0)for(let i=0;i<Math.min(this.getNumInputs(),t.length);++i)this.fInChannels[i].set(t[i]);if(this.fComputeHandler&&this.fComputeHandler(a),this.setBufferOffset(0),this.setMixingOffset(0,a),this.fInstance.mixerAPI.clearOutput(a,this.getNumOutputs(),this.fAudioOutputs),this.fVoiceTable.forEach(i=>i.fLevel=0),this.renderStolenVoices(a),this.renderBlock(n,this.fRenderSlice,a),this.fVoiceTable.forEach(i=>{i.fCurNote===I.kReleaseVoice&&i.fLevel<this.fStopLevel&&(i.fCurNote=I.kFreeVoice)}),this.fActiveVoicesHandler){let i=this.getNumActiveVoices();i!==this.fActiveVoices&&(this.fActiveVoices=i,this.fActiveVoicesHandler(i))}if(this.updateOutputs(),this.clearNonFinite(),s!==void 0){for(let i=0;i<Math.min(this.getNumOutputs(),s.length);i++){let u=this.fOutChannels[i];s[i].set(u)}this.fPlotHandler&&(this.fPlotHandler(s,this.fBufferNum++,this.fCachedEvents.length?this.fCachedEvents:void 0),this.fCachedEvents=[])}return!0}getNumInputs(){return this.fInstance.voiceAPI.getNumInputs(0)}getNumOutputs(){return this.fInstance.voiceAPI.getNumOutputs(0)}static findPath(t,s){if(typeof t!="object")return!1;if(t.address)return t.address===s;for(let n in t)if(L.findPath(t[n],s))return!0;return!1}setParamValue(t,s){let n=this.findConvolve(t);if(n)return n.current=Math.trunc(s),this.installAllConvolves();let r=this.fPathTable[t];if(r===void 0)return this.warnUnknownPath(t,"ignored");this.fPlotHandler&&this.fCachedEvents.push({type:"param",data:{path:t,value:s}}),this.fJSONEffect&&L.findPath(this.fJSONEffect.ui,t)&&this.fInstance.effectAPI?this.fInstance.effectAPI.setParamValue(this.fEffect,r,s):this.fVoiceTable.forEach(a=>a.setParamValue(r,s)),this.callInputParamHandler(t,this.getParamValue(t))}getParamValue(t){let s=this.findConvolve(t);if(s)return s.current;let n=this.fPathTable[t];return n===void 0?(this.warnUnknownPath(t,"returning 0"),0):this.fJSONEffect&&L.findPath(this.fJSONEffect.ui,t)&&this.fInstance.effectAPI?this.fInstance.effectAPI.getParamValue(this.fEffect,n):this.fVoiceTable[0].getParamValue(n)}getMeta(){let t=this.fJSONDsp,s=this.fJSONEffect,n={...t};return s?n.ui=[{type:"tgroup",label:"Sequencer",items:[{type:"vgroup",label:"Instrument",items:t.ui},{type:"vgroup",label:"Effect",items:s.ui}]}]:n.ui=[{type:"tgroup",label:"Polyphonic",items:[{type:"vgroup",label:"Voices",items:t.ui}]}],n}getJSON(){return JSON.stringify(this.getMeta())}getUI(){return this.getMeta().ui}getDescriptors(){return this.fDescriptor}midiMessage(t){if(!this.acceptMidiStatus(t[0]))return;let s=t[0]>>4,n=t[0]&15,r=t[1],a=t[2];if(s===8||s===9&&a===0)return this.keyOff(n,r,a);if(s===9)return this.keyOn(n,r,a);super.midiMessage(t)}ctrlChange(t,s,n){s===123?this.channelNotesOff(t,!1):s===120?this.channelNotesOff(t,!0):super.ctrlChange(t,s,n)}channelNotesOff(t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"ctrlChange",data:[t,s?120:123,0]});for(let n=0;n<this.fVoiceTable.length;n++){let r=this.fVoiceTable[n];r.fChannel===t&&r.fCurNote!==I.kFreeVoice&&r.keyOff(s)}}keyOn(t,s,n){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOn",data:[t,s,n]});let r=this.getFreeVoice();this.fVoiceTable[r].fChannel=t,this.fVoiceTable[r].keyOn(s,n,this.fVoiceTable[r].fCurNote==I.kLegatoVoice)}keyOff(t,s,n){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOff",data:[t,s,n]});let r=this.getPlayingVoice(t,s);r!==I.kNoVoice?this.fVoiceTable[r].keyOff():E(`Playing pitch = %d not found\n`,s)}allNotesOff(t=!0){this.fCachedEvents.push({type:"ctrlChange",data:[0,123,0]}),this.fVoiceTable.forEach(s=>s.keyOff(t))}getNumActiveVoices(){let t=0;for(let s=0;s<this.fVoiceTable.length;s++)this.fVoiceTable[s].fCurNote!==I.kFreeVoice&&t++;return t}setActiveVoicesHandler(t){this.fActiveVoicesHandler=t,this.fActiveVoices=this.getNumActiveVoices()}getActiveVoicesHandler(){return this.fActiveVoicesHandler}};d(L,"FaustPolyWebAudioDsp");var X=L;fe({FaustBaseWebAudioDsp:w,FaustMonoWebAudioDsp:void 0,FaustPolyWebAudioDsp:X,FaustWebAudioDspVoice:I,FaustWasmInstantiator:le,FaustAudioWorkletProcessorCommunicator:q},faustData);})();\n';
+var fftProcessorSource = '(()=>{var ye=Object.defineProperty;var y=(D,e)=>ye(D,"name",{value:e,configurable:!0});var Ie=y((D,e,t=!0)=>{let{registerProcessor:s,AudioWorkletProcessor:n,sampleRate:r}=globalThis,i=globalThis,a=128,{FaustBaseWebAudioDsp:o,FaustWasmInstantiator:f,FaustMonoWebAudioDsp:l,FaustAudioWorkletProcessorCommunicator:g,FFTUtils:m}=D,{processorName:M,dspName:B,dspMeta:V,fftOptions:P}=e,{windowFunctions:C,getFFT:k,fftToSignal:L,signalToFFT:ce,signalToNoFFT:me}=m,pe=y((A,F)=>Math.abs(F)<1?Math.ceil(A*(1/F))/(1/F):Math.ceil(A/F)*F,"ceil"),_=y((A,F)=>(A%F+F)%F,"mod"),de=y((A,F)=>{for(let p=0;p<A.length;p++)A[p]*=F(p,A.length)},"apply"),q=["/fftSize","/fftHopSize","/fftOverlap","/windowFunction","/noIFFT"],X=y((A,F,p=0,c=0)=>{let h=A.length,u=F.length,d=Math.min(h,u),b=0,S=_(p,h)||0,E=_(c,u)||0;for(;b<d;){let I=Math.min(d-b,h-S,u-E),O=E+I;E===0&&O===u?A.set(F,S):A.set(F.subarray(E,O),S),S=(S+I)%h,E=O%u,b+=I}return S},"setTypedArray"),be=y(A=>"address"in A&&!!q.find(p=>A.address.endsWith(p))?null:A.type==="vslider"||A.type==="hslider"||A.type==="nentry"?{name:A.address,defaultValue:A.init||0,minValue:A.min||0,maxValue:A.max||0}:A.type==="button"||A.type==="checkbox"?{name:A.address,defaultValue:A.init||0,minValue:0,maxValue:1}:null,"analyseParameters"),Z=class Z extends n{constructor(p){super(p);this.paramValuesCache={};this.fEventQueue=[];this.destroyed=!1;this.$inputWrite=0;this.$inputRead=0;this.$outputWrite=0;this.$outputRead=0;this.noIFFT=!1;this.fftInput=[];this.fftOutput=[];this.fftOverlap=0;this.fftHopSize=0;this.fftSize=0;this.fftBufferSize=0;this.fPlotHandler=null;this.fNonFiniteHandler=null;this.fCachedEvents=[];this.fBufferNum=0;this.soundfiles={};this.windowFunction=null;this.handleMessageAux=y(p=>{var h,u,d,b;let c=p.data;switch(c.type){case"midi":this.atTime(c,()=>this.midiMessage(c.data));break;case"ctrlChange":this.atTime(c,()=>this.ctrlChange(c.data[0],c.data[1],c.data[2]));break;case"pitchWheel":this.atTime(c,()=>this.pitchWheel(c.data[0],c.data[1]));break;case"param":this.atTime(c,()=>this.setParamValue(c.data.path,c.data.value));break;case"setPlotHandler":{c.data?this.fPlotHandler=(S,E,I)=>{I&&this.fCachedEvents.push(...I)}:this.fPlotHandler=null,(h=this.fDSPCode)==null||h.setPlotHandler(this.fPlotHandler);break}case"setNonFiniteHandler":{this.fNonFiniteHandler=c.data?()=>this.port.postMessage({type:"nonfinite"}):null,(u=this.fDSPCode)==null||u.setNonFiniteHandler(this.fNonFiniteHandler);break}case"setupWamEventHandler":{this.setupWamEventHandler();break}case"start":{(d=this.fDSPCode)==null||d.start();break}case"stop":{this.fEventQueue.length=0,(b=this.fDSPCode)==null||b.stop();break}case"destroy":{this.fEventQueue.length=0,this.port.close(),this.destroy();break}default:break}},"handleMessageAux");this.port.addEventListener("message",this.handleMessageAux),this.port.start(),this.communicator=new g(this.port);let{parameterDescriptors:c}=this.constructor;c.forEach(S=>{this.paramValuesCache[S.name]=S.defaultValue||0});let{factory:h,sampleSize:u}=p.processorOptions;this.dspInstance=f.createSyncMonoDSPInstance(h),this.sampleSize=u,this.soundfiles=h.soundfiles,this.initFFT();let{moduleId:d,instanceId:b}=p.processorOptions;!d||!b||(this.wamInfo={moduleId:d,instanceId:b})}get fftProcessorBufferSize(){return this.fftSize/2+1}async initFFT(){return this.FFT=await k(),await this.createFFTProcessor(),!0}static get parameterDescriptors(){let p=[],c=y(h=>{let u=be(h);u&&p.push(u)},"callback");return o.parseUI(V.ui,c),[...p,{defaultValue:(P==null?void 0:P.fftSize)||1024,maxValue:4294967296,minValue:2,name:"fftSize"},{defaultValue:(P==null?void 0:P.fftOverlap)||2,maxValue:32,minValue:1,name:"fftOverlap"},{defaultValue:typeof(P==null?void 0:P.defaultWindowFunction)=="number"?P.defaultWindowFunction+1:0,maxValue:(C==null?void 0:C.length)||0,minValue:0,name:"windowFunction"},{defaultValue:+!!(P!=null&&P.noIFFT)||0,maxValue:1,minValue:0,name:"noIFFT"}]}setupWamEventHandler(){var b;if(!this.wamInfo)return;let{moduleId:p,instanceId:c}=this.wamInfo,{webAudioModules:h}=globalThis,u=h.getModuleScope(p),d=(b=u==null?void 0:u.paramMgrProcessors)==null?void 0:b[c];d&&(d.handleEvent||(d.handleEvent=S=>{S.type==="wam-midi"&&this.atTime(S,()=>this.midiMessage(S.data.bytes))}))}processFFT(){let p=_(this.$inputWrite-this.$inputRead,this.fftBufferSize)||this.fftBufferSize;for(;p>=this.fftSize;){let c=[];this.fDSPCode.compute(h=>{for(let u=0;u<Math.min(this.fftInput.length,Math.ceil(h.length/3));u++){let d=this.rfft.forward(b=>{X(b,this.fftInput[u],0,this.$inputRead);for(let S=0;S<b.length;S++)b[S]*=this.window[S]});L(d,h[u*3],h[u*3+1],h[u*3+2])}for(let u=this.fftInput.length*3;u<h.length;u++)u%3===2?h[u].forEach((d,b)=>h[u][b]=b):h[u].fill(0)},h=>{c=h}),this.$inputRead+=this.fftHopSize,this.$inputRead%=this.fftBufferSize,p-=this.fftHopSize;for(let h=0;h<this.fftOutput.length;h++){let u;this.noIFFT?(u=this.noIFFTBuffer,me(c[h*2]||this.fftProcessorZeros,c[h*2+1]||this.fftProcessorZeros,u)):u=this.rfft.inverse(b=>{ce(c[h*2]||this.fftProcessorZeros,c[h*2+1]||this.fftProcessorZeros,b)});for(let b=0;b<u.length;b++)u[b]*=this.window[b];let d;for(let b=0;b<u.length-this.fftHopSize;b++)d=_(this.$outputWrite+b,this.fftBufferSize),this.fftOutput[h][d]+=u[b],h===0&&(this.windowSumSquare[d]+=this.noIFFT?this.window[b]:this.window[b]**2);for(let b=u.length-this.fftHopSize;b<u.length;b++)d=_(this.$outputWrite+b,this.fftBufferSize),this.fftOutput[h][d]=u[b],h===0&&(this.windowSumSquare[d]=this.noIFFT?this.window[b]:this.window[b]**2)}this.$outputWrite+=this.fftHopSize,this.$outputWrite%=this.fftBufferSize}}process(p,c,h){if(this.destroyed)return!1;if(!this.FFT)return!0;let u=p[0],d=c[0],b=(u==null?void 0:u.length)||0,S=(d==null?void 0:d.length)||0,E=u!=null&&u.length&&Math.max(...u.map(I=>I.length))||128;if(this.noIFFT=!!h.noIFFT[0],this.resetFFT(~~h.fftSize[0],~~h.fftOverlap[0],~~h.windowFunction[0],b,S,E),!this.fDSPCode)return!0;this.applyDueEvents(i.currentFrame);for(let I in h){if(q.find(w=>`/${I}`.endsWith(w)))continue;let[O]=h[I];O!==this.paramValuesCache[I]&&this.setParamValue(I,O)}if(this.communicator.getNewAccDataAvailable()){let I=this.communicator.getAcc();if(I){this.communicator.setNewAccDataAvailable(!1);let{invert:O,...w}=I;this.propagateAcc(w,O)}}if(this.communicator.getNewGyrDataAvailable()){let I=this.communicator.getGyr();I&&(this.communicator.setNewGyrDataAvailable(!1),this.propagateGyr(I))}if(u!=null&&u.length){let I=0;for(let O=0;O<u.length;O++){let w=this.fftInput[O],$=u[O].length?u[O]:new Float32Array(E);I=X(w,$,this.$inputWrite)}this.$inputWrite=I}else this.$inputWrite+=E,this.$inputWrite%=this.fftBufferSize;this.processFFT();for(let I=0;I<d.length;I++){X(d[I],this.fftOutput[I],0,this.$outputRead);let O=0;for(let w=0;w<E;w++)O=this.windowSumSquare[_(this.$outputRead+w,this.fftBufferSize)],d[I][w]/=O<1e-8?1:O}return this.$outputRead+=E,this.$outputRead%=this.fftBufferSize,this.fPlotHandler&&(this.port.postMessage({type:"plot",value:d,index:this.fBufferNum++,events:this.fCachedEvents}),this.fCachedEvents=[]),!0}messageFrame(p){let c=Number.isFinite(p.frame)?p.frame:Number.isFinite(p.time)?p.time*r:null;return c===null?null:Math.round(c)}atTime(p,c){let h=this.messageFrame(p);if(h===null){c();return}let u=y(()=>{try{c()}catch(b){console.error(`Faust: a message timed for frame ${h} threw and was dropped`,b)}},"guarded"),d=this.fEventQueue.length;for(;d>0&&this.fEventQueue[d-1].frame>h;)d--;this.fEventQueue.splice(d,0,{frame:h,apply:u})}applyDueEvents(p){let c=p+a;for(;this.fEventQueue.length&&this.fEventQueue[0].frame<c;)this.fEventQueue.shift().apply()}setParamValue(p,c){var h;(h=this.fDSPCode)==null||h.setParamValue(p,c),this.paramValuesCache[p]=c}midiMessage(p){var c;(c=this.fDSPCode)==null||c.midiMessage(p)}ctrlChange(p,c,h){var u;(u=this.fDSPCode)==null||u.ctrlChange(p,c,h)}pitchWheel(p,c){var h;(h=this.fDSPCode)==null||h.pitchWheel(p,c)}propagateAcc(p,c=!1){this.fDSPCode.propagateAcc(p,c)}propagateGyr(p){this.fDSPCode.propagateGyr(p)}resetFFT(p,c,h,u,d,b){var oe,ue;let S=~~pe(Math.max(2,p||1024),2),E=~~Math.min(S,Math.max(1,c)),I=~~Math.max(1,S/E),O=S-Math.min(I,b),w=null;h!==0&&(w=typeof C=="object"&&C[~~h-1]||null);let $=S!==this.fftSize,Q=E!==this.fftOverlap;if(($||Q)&&(this.fftSize=S,this.fftOverlap=E,this.fftHopSize=I,this.$inputWrite=0,this.$inputRead=0,this.$outputWrite=0,this.$outputRead=-O,this.fftBufferSize=Math.max(S*2-this.fftHopSize,b*2),!$&&this.fftHopSizeParam&&((oe=this.fDSPCode)==null||oe.setParamValue(this.fftHopSizeParam,this.fftHopSize))),$&&((ue=this.rfft)==null||ue.dispose(),this.rfft=new this.FFT(S),this.noIFFTBuffer=new Float32Array(this.fftSize),this.createFFTProcessor()),($||Q||w!==this.windowFunction)&&(this.windowFunction=w,this.window=new Float32Array(S),this.window.fill(1),w&&de(this.window,w),this.windowSumSquare=new Float32Array(this.fftBufferSize)),this.fftInput.length>u&&this.fftInput.splice(u),this.fftOutput.length>d&&this.fftOutput.splice(d),$||Q){for(let N=0;N<u;N++)this.fftInput[N]=new Float32Array(this.fftBufferSize);for(let N=0;N<d;N++)this.fftOutput[N]=new Float32Array(this.fftBufferSize)}else{if(this.fftInput.length<u)for(let N=this.fftInput.length;N<u;N++)this.fftInput[N]=new Float32Array(this.fftBufferSize);if(this.fftOutput.length<d)for(let N=this.fftOutput.length;N<d;N++)this.fftOutput[N]=new Float32Array(this.fftBufferSize)}}async createFFTProcessor(){var h,u;(h=this.fDSPCode)==null||h.stop(),(u=this.fDSPCode)==null||u.destroy(),this.fDSPCode=new l(this.dspInstance,r,this.sampleSize,this.fftProcessorBufferSize,this.soundfiles),this.fDSPCode.setOutputParamHandler((d,b)=>this.port.postMessage({path:d,value:b,type:"out-param"})),this.fDSPCode.setInputParamHandler((d,b)=>this.port.postMessage({path:d,value:b,type:"in-param"})),this.fDSPCode.setNonFiniteHandler(this.fNonFiniteHandler),this.fDSPCode.setPlotHandler(this.fPlotHandler);let p=this.fDSPCode.getParams();this.fDSPCode.start();for(let d in this.paramValuesCache)q.find(b=>`/${d}`.endsWith(b))||this.fDSPCode.setParamValue(d,this.paramValuesCache[d]);let c=p.find(d=>d.endsWith("/fftSize"));c&&this.fDSPCode.setParamValue(c,this.fftSize),this.fftHopSizeParam=p.find(d=>d.endsWith("/fftHopSize")),this.fftHopSizeParam&&this.fDSPCode.setParamValue(this.fftHopSizeParam,this.fftHopSize),this.fftProcessorZeros=new Float32Array(this.fftProcessorBufferSize)}destroy(){var p,c,h;(p=this.fDSPCode)==null||p.stop(),(c=this.fDSPCode)==null||c.destroy(),(h=this.rfft)==null||h.dispose(),this.destroyed=!0}};y(Z,"FaustFFTAudioWorkletProcessor");let G=Z,ge=G;if(t){let A=M||B||"myfftdsp",F=globalThis;F.__faustRegisteredProcessors||(F.__faustRegisteredProcessors=new Set),F.__faustRegisteredProcessors.has(A)||(s(A,ge),F.__faustRegisteredProcessors.add(A))}return G},"getFaustFFTAudioWorkletProcessor"),fe=Ie;var ee=class ee{constructor(e){this.port=e,this.supportSharedArrayBuffer=!!globalThis.SharedArrayBuffer,this.byteLength=4*Uint8Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT+3*Float32Array.BYTES_PER_ELEMENT}initializeBuffer(e){let t=0;this.uin8Invert=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewAccData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.uin8NewGyrData=new Uint8ClampedArray(e,t,1),t+=Uint8ClampedArray.BYTES_PER_ELEMENT,t+=Uint8ClampedArray.BYTES_PER_ELEMENT,this.f32Acc=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT,this.f32Gyr=new Float32Array(e,t,3),t+=3*Float32Array.BYTES_PER_ELEMENT}setNewAccDataAvailable(e){this.uin8NewAccData&&(this.uin8NewAccData[0]=+e)}getNewAccDataAvailable(){var e;return!!((e=this.uin8NewAccData)!=null&&e[0])}setNewGyrDataAvailable(e){this.uin8NewGyrData&&(this.uin8NewGyrData[0]=+e)}getNewGyrDataAvailable(){var e;return!!((e=this.uin8NewGyrData)!=null&&e[0])}setAcc({x:e,y:t,z:s},n=!1){if(!this.supportSharedArrayBuffer){let r={type:"acc",data:{x:e,y:t,z:s},invert:n};this.port.postMessage(r)}this.uin8NewAccData&&(this.uin8Invert[0]=+n,this.f32Acc[0]=e,this.f32Acc[1]=t,this.f32Acc[2]=s,this.uin8NewAccData[0]=1)}getAcc(){if(!this.uin8NewAccData)return;let e=!!this.uin8Invert[0],[t,s,n]=this.f32Acc;return{x:t,y:s,z:n,invert:e}}setGyr({alpha:e,beta:t,gamma:s}){if(!this.supportSharedArrayBuffer){let n={type:"gyr",data:{alpha:e,beta:t,gamma:s}};this.port.postMessage(n)}this.uin8NewGyrData&&(this.f32Gyr[0]=e,this.f32Gyr[1]=t,this.f32Gyr[2]=s,this.uin8NewGyrData[0]=1)}getGyr(){if(!this.uin8NewGyrData)return;let[e,t,s]=this.f32Gyr;return{alpha:e,beta:t,gamma:s}}};y(ee,"FaustAudioWorkletCommunicator");var Y=ee;var te=class te extends Y{constructor(e){if(super(e),this.supportSharedArrayBuffer)this.port.addEventListener("message",t=>{let{data:s}=t;s.type==="initSab"&&this.initializeBuffer(s.sab)});else{let t=new ArrayBuffer(this.byteLength);this.initializeBuffer(t),this.port.addEventListener("message",s=>{let n=s.data;switch(n.type){case"acc":{this.setAcc(n.data,n.invert);break}case"gyr":{this.setGyr(n.data);break}default:break}})}}};y(te,"FaustAudioWorkletProcessorCommunicator");var J=te;var se=class se{constructor(e){this.fExports=e}compute(e,t,s,n){this.fExports.compute(e,t,s,n)}getNumInputs(e){return this.fExports.getNumInputs(e)}getNumOutputs(e){return this.fExports.getNumOutputs(e)}getParamValue(e,t){return this.fExports.getParamValue(e,t)}getSampleRate(e){return this.fExports.getSampleRate(e)}init(e,t){this.fExports.init(e,t)}instanceClear(e){this.fExports.instanceClear(e)}instanceConstants(e,t){this.fExports.instanceConstants(e,t)}instanceInit(e,t){this.fExports.instanceInit(e,t)}instanceResetUserInterface(e){this.fExports.instanceResetUserInterface(e)}prepare(e,t,s,n){var r,i,a;return(a=(i=(r=this.fExports).prepare)==null?void 0:i.call(r,e,t,s,n))!=null?a:0}setParamValue(e,t,s){this.fExports.setParamValue(e,t,s)}};y(se,"FaustDspInstance");var W=se;var re=class re{static createWasmImport(e){return{env:{memory:e||new WebAssembly.Memory({initial:100}),memoryBase:0,tableBase:0,_abs:Math.abs,_acosf:Math.acos,_asinf:Math.asin,_atanf:Math.atan,_atan2f:Math.atan2,_ceilf:Math.ceil,_cosf:Math.cos,_expf:Math.exp,_floorf:Math.floor,_fmodf:y((t,s)=>t%s,"_fmodf"),_logf:Math.log,_log10f:Math.log10,_max_f:Math.max,_min_f:Math.min,_remainderf:y((t,s)=>t-Math.round(t/s)*s,"_remainderf"),_powf:Math.pow,_roundf:Math.round,_sinf:Math.sin,_sqrtf:Math.sqrt,_tanf:Math.tan,_acoshf:Math.acosh,_asinhf:Math.asinh,_atanhf:Math.atanh,_coshf:Math.cosh,_sinhf:Math.sinh,_tanhf:Math.tanh,_isnanf:Number.isNaN,_isinff:y(t=>!isFinite(t),"_isinff"),_copysignf:y((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysignf"),_acos:Math.acos,_asin:Math.asin,_atan:Math.atan,_atan2:Math.atan2,_ceil:Math.ceil,_cos:Math.cos,_exp:Math.exp,_floor:Math.floor,_fmod:y((t,s)=>t%s,"_fmod"),_log:Math.log,_log10:Math.log10,_max_:Math.max,_min_:Math.min,_remainder:y((t,s)=>t-Math.round(t/s)*s,"_remainder"),_pow:Math.pow,_round:Math.round,_sin:Math.sin,_sqrt:Math.sqrt,_tan:Math.tan,_acosh:Math.acosh,_asinh:Math.asinh,_atanh:Math.atanh,_cosh:Math.cosh,_sinh:Math.sinh,_tanh:Math.tanh,_isnan:Number.isNaN,_isinf:y(t=>!isFinite(t),"_isinf"),_copysign:y((t,s)=>Math.sign(t)===Math.sign(s)?t:-t,"_copysign"),table:new WebAssembly.Table({initial:0,element:"anyfunc"})}}}static createWasmMemoryPoly(e,t,s,n,r){let i=Math.max(4,e),a=t,o=y(g=>{let m=65536;for(;m<g;)m*=2;return m},"pow2limit"),f=n?n.size:0,l=o(f+s.size*i+(s.inputs+s.outputs*2)*(a+r*t))/65536;return l=Math.max(2,l),new WebAssembly.Memory({initial:l})}static createWasmMemoryMono(e,t,s){let n=e,r=(t.size+(t.inputs+t.outputs)*(n+s*e))/65536;return new WebAssembly.Memory({initial:r*2})}static createMonoDSPInstanceAux(e,t,s=null){let n=e.exports,r=new W(n);return{memory:s||e.exports.memory,api:r,json:t}}static createMemoryMono(e){let t=JSON.parse(e.json),s=t.compile_options.match("-double")?8:4;return this.createWasmMemoryMono(s,t,8192)}static createMemoryPoly(e,t,s){let n=JSON.parse(t.json),r=s&&s.json?JSON.parse(s.json):null,i=n.compile_options.match("-double")?8:4;return this.createWasmMemoryPoly(e,i,n,r,8192)}static createMixerAux(e,t){let s={imports:{print:console.log},memory:{memory:t}};return new WebAssembly.Instance(e,s).exports}static async loadDSPFactory(e,t){let s=await fetch(e);if(!s.ok)throw new Error(`=> exception raised while running loadDSPFactory, file not found: ${e}`);let n=await s.arrayBuffer(),r=await WebAssembly.compile(n),a=await(await fetch(t)).text(),l=JSON.parse(a).compile_options.indexOf("wasm-e")!==-1;return{cfactory:0,code:new Uint8Array(n),module:r,json:a,poly:l}}static async loadDSPMixer(e,t){let s=null;return t?s=new Uint8Array(t.readFile(e,{encoding:"binary"})):s=await(await fetch(e)).arrayBuffer(),WebAssembly.compile(s)}static async createAsyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=await WebAssembly.instantiate(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=await WebAssembly.instantiate(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static createSyncMonoDSPInstance(e){if(/"type":\\s*"soundfile"/.test(e.json)){let n=this.createMemoryMono(e),r=new WebAssembly.Instance(e.module,this.createWasmImport(n));return this.createMonoDSPInstanceAux(r,e.json,n)}else{let n=new WebAssembly.Instance(e.module,this.createWasmImport());return this.createMonoDSPInstanceAux(n,e.json)}}static async createAsyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),a=(await WebAssembly.instantiate(e.module,this.createWasmImport(r))).exports,o=new W(a),f=this.createMixerAux(t,r);if(n){let g=(await WebAssembly.instantiate(n.module,this.createWasmImport(r))).exports,m=new W(g);return{memory:r,voices:s,voiceAPI:o,effectAPI:m,mixerAPI:f,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:o,mixerAPI:f,voiceJSON:e.json}}static createSyncPolyDSPInstance(e,t,s,n){let r=this.createMemoryPoly(s,e,n),a=new WebAssembly.Instance(e.module,this.createWasmImport(r)).exports,o=new W(a),f=this.createMixerAux(t,r);if(n){let g=new WebAssembly.Instance(n.module,this.createWasmImport(r)).exports,m=new W(g);return{memory:r,voices:s,voiceAPI:o,effectAPI:m,mixerAPI:f,voiceJSON:e.json,effectJSON:n.json}}else return{memory:r,voices:s,voiceAPI:o,mixerAPI:f,voiceJSON:e.json}}};y(re,"FaustWasmInstantiator");var ne=re,le=ne;function Ae(D,e,t){if(e===t||D.length===0)return D;let s=t/e,n=Math.min(1,s)*.97,r=32/n,i=8.6,a=y(l=>{let g=1,m=1;for(let M=1;M<64&&(m*=l/(2*M)*(l/(2*M)),g+=m,!(m<1e-17*g));M++);return g},"bessel"),o=a(i),f=new Float32Array(Math.ceil(D.length*s));for(let l=0;l<f.length;l++){let g=l/s,m=Math.max(0,Math.ceil(g-r)),M=Math.min(D.length-1,Math.floor(g+r)),B=0;for(let V=m;V<=M;V++){let P=Math.PI*n*(g-V),C=(g-V)/r;Math.abs(C)>=1||(B+=D[V]*(P===0?1:Math.sin(P)/P)*a(i*Math.sqrt(1-C*C))/o)}f[l]=B*n}return f}y(Ae,"resample");function he(D,e,t,s){let n=new Float64Array(e*t);if(!D||D.audioBuffer.length===0)return n;let r=D.sampleRate/s,i=Math.max(1,Math.min(t,Math.floor(s/1e3))),a=D.audioBuffer.map(o=>Ae(o,D.sampleRate,s));for(let o=0;o<e;o++){let f=a[o%a.length],l=Math.min(f.length,t);for(let g=0;g<l;g++){let m=g-(t-i),M=f.length>t&&m>=0?.5*(1+Math.cos(Math.PI*(m+1)/i)):1;n[o*t+g]=f[g]*r*M}}return n}y(he,"convolveCoefficients");var v=class v{static convertToAxis(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;default:return console.error("Error: Axis not found value: "+e),0}}static convertToCurve(e){switch(e){case 0:return 0;case 1:return 1;case 2:return 2;case 3:return 3;default:return console.error("Error: Curve not found value: "+e),0}}static get Range(){return this._Range||(this._Range=class{constructor(e,t){this.fLo=Math.min(e,t),this.fHi=Math.max(e,t)}clip(e){return e<this.fLo?this.fLo:e>this.fHi?this.fHi:e}}),this._Range}static get Interpolator(){return this._Interpolator||(this._Interpolator=class{constructor(e,t,s,n){this.fRange=new v.Range(e,t),t!==e?(this.fCoef=(n-s)/(t-e),this.fOffset=s-e*this.fCoef):(this.fCoef=0,this.fOffset=(s+n)/2)}returnMappedValue(e){let t=this.fRange.clip(e);return this.fOffset+t*this.fCoef}getLowHigh(e,t){return{amin:this.fRange.fLo,amax:this.fRange.fHi}}}),this._Interpolator}static get Interpolator3pt(){return this._Interpolator3pt||(this._Interpolator3pt=class{constructor(e,t,s,n,r,i){this.fSegment1=new v.Interpolator(e,t,n,r),this.fSegment2=new v.Interpolator(t,s,r,i),this.fMid=t}returnMappedValue(e){return e<this.fMid?this.fSegment1.returnMappedValue(e):this.fSegment2.returnMappedValue(e)}getMappingValues(e,t,s){let n=this.fSegment1.getLowHigh(e,t),r=this.fSegment2.getLowHigh(t,s);return{amin:n.amin,amid:r.amin,amax:r.amax}}}),this._Interpolator3pt}static get UpConverter(){return this._UpConverter||(this._UpConverter=class{constructor(e,t,s,n,r,i){this.fActive=!0;this.fA2F=new v.Interpolator3pt(e,t,s,n,r,i),this.fF2A=new v.Interpolator3pt(n,r,i,e,t,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,i){this.fA2F=new v.Interpolator3pt(e,t,s,n,r,i),this.fF2A=new v.Interpolator3pt(n,r,i,e,t,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpConverter}static get DownConverter(){return this._DownConverter||(this._DownConverter=class{constructor(e,t,s,n,r,i){this.fActive=!0;this.fA2F=new v.Interpolator3pt(e,t,s,i,r,n),this.fF2A=new v.Interpolator3pt(n,r,i,s,t,e)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,i){this.fA2F=new v.Interpolator3pt(e,t,s,i,r,n),this.fF2A=new v.Interpolator3pt(n,r,i,s,t,e)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownConverter}static get UpDownConverter(){return this._UpDownConverter||(this._UpDownConverter=class{constructor(e,t,s,n,r,i){this.fActive=!0;this.fA2F=new v.Interpolator3pt(e,t,s,n,i,n),this.fF2A=new v.Interpolator(n,i,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,i){this.fA2F=new v.Interpolator3pt(e,t,s,n,i,n),this.fF2A=new v.Interpolator(n,i,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._UpDownConverter}static get DownUpConverter(){return this._DownUpConverter||(this._DownUpConverter=class{constructor(e,t,s,n,r,i){this.fActive=!0;this.fA2F=new v.Interpolator3pt(e,t,s,i,n,i),this.fF2A=new v.Interpolator(n,i,e,s)}uiToFaust(e){return this.fA2F.returnMappedValue(e)}faustToUi(e){return this.fF2A.returnMappedValue(e)}setMappingValues(e,t,s,n,r,i){this.fA2F=new v.Interpolator3pt(e,t,s,i,n,i),this.fF2A=new v.Interpolator(n,i,e,s)}getMappingValues(e,t,s){return this.fA2F.getMappingValues(e,t,s)}setActive(e){this.fActive=e}getActive(){return this.fActive}}),this._DownUpConverter}static buildHandler(e,t,s,n,r,i,a){switch(e){case 0:return new v.UpConverter(t,s,n,r,i,a);case 1:return new v.DownConverter(t,s,n,r,i,a);case 2:return new v.UpDownConverter(t,s,n,r,i,a);case 3:return new v.DownUpConverter(t,s,n,r,i,a);default:return new v.UpConverter(t,s,n,r,i,a)}}};y(v,"FaustSensors");var z=v;function T(...D){U.gDebug&&console.log(...D)}y(T,"debugLog");var ie=class ie{constructor(e,t){this.memory=e,this.allocatedBytes=t}alloc(e){let t=this.allocatedBytes+7&-8,s=t+e,n=this.memory.buffer.byteLength;if(s>n){let r=Math.ceil((s-n)/65536);T(`GROW: ${r} pages`),this.memory.grow(r)}return this.allocatedBytes=s,t}getBuffer(){return this.memory.buffer}getInt32Array(){return new Int32Array(this.memory.buffer)}getInt64Array(){return new BigInt64Array(this.memory.buffer)}getFloat32Array(){return new Float32Array(this.memory.buffer)}getFloat64Array(){return new Float64Array(this.memory.buffer)}};y(ie,"WasmAllocator");var j=ie,x=class x{static get MAX_SOUNDFILE_PARTS(){return 256}static get MAX_CHAN(){return 64}static get BUFFER_SIZE(){return 1024}static get SAMPLE_RATE(){return 44100}constructor(e,t,s,n,r,i){this.fSampleSize=t,this.fIntSize=this.fSampleSize,this.fPtrSize=4,this.fAllocator=e,T(`Soundfile constructor: curChan: ${s}, length: ${n}, totalParts: ${i}`),this.fPtr=e.alloc(4*this.fPtrSize+12),this.fLength=e.alloc(x.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fSR=e.alloc(x.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fOffset=e.alloc(x.MAX_SOUNDFILE_PARTS*this.fIntSize),this.fBuffers=this.allocBuffers(s,n);let a=this.fAllocator.getInt32Array();a[this.fPtr>>2]=this.fBuffers,a[this.fPtr+this.fPtrSize>>2]=this.fLength,a[this.fPtr+2*this.fPtrSize>>2]=this.fSR,a[this.fPtr+3*this.fPtrSize>>2]=this.fOffset,a[this.fPtr+4*this.fPtrSize>>2]=s,a[this.fPtr+4*this.fPtrSize+4>>2]=i,a[this.fPtr+4*this.fPtrSize+8>>2]=this.fSampleSize===8?1:0;for(let o=0;o<s;o++){let f=a[(this.fBuffers>>2)+o];T(`allocBuffers AFTER: ${o} - ${f}`)}}allocBuffers(e,t){let s=this.fAllocator.alloc(e*this.fPtrSize);T(`allocBuffers buffers: ${s}`);for(let n=0;n<e;n++){let r=this.fAllocator.alloc(t*this.fSampleSize),i=this.fAllocator.getInt32Array();i[(s>>2)+n]=r}return s}copyToOut(e,t,s,n){if(this.fIntSize===4){let r=this.fAllocator.getInt32Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=n.audioBuffer[0].length,r[(this.fSR>>Math.log2(this.fIntSize))+e]=n.sampleRate,r[(this.fOffset>>Math.log2(this.fIntSize))+e]=s}else{let r=this.fAllocator.getInt64Array();r[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(n.audioBuffer[0].length),r[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(n.sampleRate),r[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(s)}T(`copyToOut: part: ${e}, maxChannels: ${t}, offset: ${s}, buffer: ${n}`),this.fSampleSize===8?this.copyToOutReal64(t,s,n):this.copyToOutReal32(t,s,n)}copyToOutReal32(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat32Array();for(let i=0;i<s.audioBuffer.length;i++){let a=s.audioBuffer[i],o=n[(this.fBuffers>>2)+i],f=o+t*this.fSampleSize>>Math.log2(this.fSampleSize),l=o+(t+a.length)*this.fSampleSize>>Math.log2(this.fSampleSize);T(`copyToOutReal32 begin: ${f}, end: ${l}, delta: ${l-f}`);let g=r.subarray(o+t*this.fSampleSize>>Math.log2(this.fSampleSize),o+(t+a.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let m=0;m<a.length;m++)g[m]=a[m]}}copyToOutReal64(e,t,s){let n=this.fAllocator.getInt32Array(),r=this.fAllocator.getFloat64Array();for(let i=0;i<s.audioBuffer.length;i++){let a=s.audioBuffer[i],o=n[(this.fBuffers>>2)+i],f=o+t*this.fSampleSize>>Math.log2(this.fSampleSize),l=o+(t+a.length)*this.fSampleSize>>Math.log2(this.fSampleSize);T(`copyToOutReal64 begin: ${f}, end: ${l}, delta: ${l-f}`);let g=r.subarray(o+t*this.fSampleSize>>Math.log2(this.fSampleSize),o+(t+a.length)*this.fSampleSize>>Math.log2(this.fSampleSize));for(let m=0;m<a.length;m++)g[m]=a[m]}}emptyFile(e,t){if(this.fIntSize===4){let s=this.fAllocator.getInt32Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=x.BUFFER_SIZE,s[(this.fSR>>Math.log2(this.fIntSize))+e]=x.SAMPLE_RATE,s[(this.fOffset>>Math.log2(this.fIntSize))+e]=t}else{let s=this.fAllocator.getInt64Array();s[(this.fLength>>Math.log2(this.fIntSize))+e]=BigInt(x.BUFFER_SIZE),s[(this.fSR>>Math.log2(this.fIntSize))+e]=BigInt(x.SAMPLE_RATE),s[(this.fOffset>>Math.log2(this.fIntSize))+e]=BigInt(t)}return t+x.BUFFER_SIZE}displayMemory(e="",t=!1){console.log("Soundfile memory: "+e),console.log(`fPtr: ${this.fPtr}`),console.log(`fBuffers: ${this.fBuffers}`),console.log(`fLength: ${this.fLength}`),console.log(`fSR: ${this.fSR}`),console.log(`fOffset: ${this.fOffset}`);let s=this.fAllocator.getInt32Array();t&&console.log(`HEAP32: ${s}`),console.log(`HEAP32[this.fPtr >> 2]: ${s[this.fPtr>>2]}`),console.log(`HEAP32[(this.fPtr + ptrSize) >> 2]: ${s[this.fPtr+this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 2 * ptrSize) >> 2]: ${s[this.fPtr+2*this.fPtrSize>>2]}`),console.log(`HEAP32[(this.fPtr + 3 * ptrSize) >> 2]: ${s[this.fPtr+3*this.fPtrSize>>2]}`)}getPtr(){return this.fPtr}getHEAP32(){return this.fAllocator.getInt32Array()}getHEAPFloat32(){return this.fAllocator.getFloat32Array()}getHEAPFloat64(){return this.fAllocator.getFloat64Array()}};y(x,"Soundfile");var R=x,H=class H{constructor(e,t,s){this.fOutputHandler=null;this.fInputHandler=null;this.fComputeHandler=null;this.fNonFiniteHandler=null;this.fNonFiniteReported=!1;this.fPlotHandler=null;this.fCachedEvents=[];this.fBufferNum=0;this.fInChannels=[];this.fOutChannels=[];this.fOutputsTimer=5;this.fInputsItems=[];this.fOutputsItems=[];this.fDescriptor=[];this.fSoundfiles=[];this.fSoundfileBuffers={};this.fConvolves=[];this.fInBase=[];this.fOutBase=[];this.fPitchwheelLabel=[];this.fCtrlLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOnLabel=new Array(128).fill(null).map(()=>[]);this.fMidiKeyOffLabel=new Array(128).fill(null).map(()=>[]);this.fMidiChannel=0;this.fPathTable={};this.fUnknownPaths=new Set;this.fUICallback=y(e=>{var t,s,n;if(e.type==="hbargraph"||e.type==="vbargraph"){let r=y(i=>{this.fPathTable[i]===void 0&&(this.fPathTable[i]=e.index)},"registerPath");this.fOutputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label)}else if(e.type==="vslider"||e.type==="hslider"||e.type==="button"||e.type==="checkbox"||e.type==="nentry"){let r=y(o=>{this.fPathTable[o]===void 0&&(this.fPathTable[o]=e.index)},"registerPath");if(this.fInputsItems.push(e.address),r(e.address),r(e.shortname),r(e.label),this.fDescriptor.push(e),!e.meta)return;let i=(t=e.min)!=null?t:0,a=(s=e.max)!=null?s:1;e.meta.forEach(o=>{let{midi:f,acc:l,gyr:g}=o;if(f){let m=f.trim();if(m==="pitchwheel"){let M=m.match(/^pitchwheel\\s(\\d+)/);M?this.fPitchwheelLabel.push({path:e.address,chan:parseInt(M[1]),min:i,max:a}):this.fPitchwheelLabel.push({path:e.address,chan:0,min:i,max:a})}else{let M=m.match(/^ctrl\\s(\\d+)\\s(\\d+)/),B=m.match(/^ctrl\\s(\\d+)/),V=m.match(/^key\\s+(\\d+)(?:\\s+(\\d+))?$/),P=m.match(/^keyon\\s+(\\d+)(?:\\s+(\\d+))?$/),C=m.match(/^keyoff\\s+(\\d+)(?:\\s+(\\d+))?$/);if(M)this.fCtrlLabel[parseInt(M[1])].push({path:e.address,chan:parseInt(M[2]),min:i,max:a});else if(B)this.fCtrlLabel[parseInt(B[1])].push({path:e.address,chan:0,min:i,max:a});else if(V){let k=parseInt(V[1]),L=V[2]?parseInt(V[2]):0;this.fMidiKeyLabel[k].push({path:e.address,chan:L,min:i,max:a})}else if(P){let k=parseInt(P[1]),L=P[2]?parseInt(P[2]):0;this.fMidiKeyOnLabel[k].push({path:e.address,chan:L,min:i,max:a})}else if(C){let k=parseInt(C[1]),L=C[2]?parseInt(C[2]):0;this.fMidiKeyOffLabel[k].push({path:e.address,chan:L,min:i,max:a})}}}if(l){let m=l.trim().split(" ").map(Number);this.setupAccHandler(e.address,z.convertToAxis(m[0]),z.convertToCurve(m[1]),m[2],m[3],m[4],e.min,e.init,e.max)}if(g){let m=g.trim().split(" ").map(Number);this.setupGyrHandler(e.address,z.convertToAxis(m[0]),z.convertToCurve(m[1]),m[2],m[3],m[4],e.min,e.init,e.max)}})}else if(e.type==="soundfile")this.fSoundfiles.push({name:e.label,url:e.url,index:e.index,basePtr:-1});else if(e.type==="convolve"){let r=(n=e.meta)==null?void 0:n.find(i=>i.clock_ratio);this.fConvolves.push({paths:[e.address,e.shortname,e.label],files:H.splitSoundfileNames(e.url),channels:e.channels,length:e.length,dataBytes:e.data_bytes,index:e.index,ratio:r?Number(r.clock_ratio):1,data:0,current:0})}},"fUICallback");this.fProcessing=!1;this.fDestroyed=!1;this.fFirstCall=!0;this.fBufferSize=t,this.fPtrSize=e,this.fSampleSize=e,this.fSoundfileBuffers=s,this.fAcc={x:[],y:[],z:[]},this.fGyr={x:[],y:[],z:[]}}warnUnknownPath(e,t){this.fUnknownPaths.has(e)||(this.fUnknownPaths.add(e),console.warn(`Faust: unknown parameter path "${e}", ${t}. Use getParams() for the list of valid paths.`))}renderBlock(e,t,s=this.fBufferSize){if(!e||e.length===0){s>0&&t(0,s);return}let n=0;for(let r=0;r<e.length;r++){let i=e[r],a=Math.min(Math.max(i.frame,0),s);a>n&&(t(n,a-n),n=a),i.apply()}n<s&&t(n,s-n)}applyEvents(e){if(e)for(let t=0;t<e.length;t++)e[t].apply()}setInputOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t}setBufferOffset(e){let t=e*this.fSampleSize;for(let s=0;s<this.fInBase.length;s++)this.fHEAP32[(this.fAudioInputs>>2)+s]=this.fInBase[s]+t;for(let s=0;s<this.fOutBase.length;s++)this.fHEAP32[(this.fAudioOutputs>>2)+s]=this.fOutBase[s]+t}static remap(e,t,s,n,r){return(e-t)/(s-t)*(r-n)+n}static parseUI(e,t){e.forEach(s=>this.parseGroup(s,t))}static parseGroup(e,t){e.items&&this.parseItems(e.items,t)}static parseItems(e,t){e.forEach(s=>this.parseItem(s,t))}static parseItem(e,t){e.type==="vgroup"||e.type==="hgroup"||e.type==="tgroup"?this.parseItems(e.items,t):t(e)}static splitSoundfileNames(e){return e.replace(/^\\{|\\}$/g,"").split(";").map(s=>s.length<=2?"":s.substring(1,s.length-1)).map(s=>s.trim()).filter(s=>s.length>0)}get hasAccInput(){return this.fAcc.x.length+this.fAcc.y.length+this.fAcc.z.length>0}propagateAcc(e,t=!1){let{x:s,y:n,z:r}=e;t?(s!==null&&this.fAcc.x.forEach(i=>i(-s)),n!==null&&this.fAcc.y.forEach(i=>i(-n)),r!==null&&this.fAcc.z.forEach(i=>i(-r))):(s!==null&&this.fAcc.x.forEach(i=>i(s)),n!==null&&this.fAcc.y.forEach(i=>i(n)),r!==null&&this.fAcc.z.forEach(i=>i(r)))}get hasGyrInput(){return this.fGyr.x.length+this.fGyr.y.length+this.fGyr.z.length>0}propagateGyr(e){let{alpha:t,beta:s,gamma:n}=e;t!==null&&this.fGyr.x.forEach(r=>r(t)),s!==null&&this.fGyr.y.forEach(r=>r(s)),n!==null&&this.fGyr.z.forEach(r=>r(n))}setupAccHandler(e,t,s,n,r,i,a,o,f){let l=z.buildHandler(s,n,r,i,a,o,f);switch(t){case 0:this.fAcc.x.push(g=>this.setParamValue(e,l.uiToFaust(g)));break;case 1:this.fAcc.y.push(g=>this.setParamValue(e,l.uiToFaust(g)));break;case 2:this.fAcc.z.push(g=>this.setParamValue(e,l.uiToFaust(g)));break}}setupGyrHandler(e,t,s,n,r,i,a,o,f){let l=z.buildHandler(s,n,r,i,a,o,f);switch(t){case 0:this.fGyr.x.push(g=>this.setParamValue(e,l.uiToFaust(g)));break;case 1:this.fGyr.y.push(g=>this.setParamValue(e,l.uiToFaust(g)));break;case 2:this.fGyr.z.push(g=>this.setParamValue(e,l.uiToFaust(g)));break}}static extractUrlsFromMeta(e){let t=e.meta.find(s=>s.soundfiles!==void 0);return t?t.soundfiles.split(";").filter(s=>s!==""):[]}loadSoundfile(e,t,s,n){T(`Soundfile ${s} paths: ${n}`);let r=H.splitSoundfileNames(n),i=this.fSoundfiles.find(a=>a.url===n);if(!i)throw new Error(`Soundfile with ${n} cannot be found !}`);if(i.basePtr!==-1){let a=e.getInt32Array();T(`Soundfile CACHE ${n}} : ${s} loaded at ${i.basePtr} in wasm memory with index ${i.index}`),a[t+i.index>>2]=i.basePtr}else{let a=this.createSoundfile(e,r,this.fSoundfileBuffers);if(a){let o=a.getHEAP32();i.basePtr=a.getPtr(),T(`Soundfile ${s} loaded at ${i.basePtr} in wasm memory with index ${i.index}`),o[t+i.index>>2]=i.basePtr}else console.log(`Soundfile ${s} for ${n} cannot be created !}`)}}createSoundfile(e,t,s,n){let r=1,i=0;for(let f of t){let l=0,g=0,m=s==null?void 0:s[f];m?(l=m.audioBuffer.length,g=m.audioBuffer[0].length):(g=R.BUFFER_SIZE,l=1),r=Math.max(r,l),i+=g}i+=(R.MAX_SOUNDFILE_PARTS-t.length)*R.BUFFER_SIZE;let a=new R(e,this.fSampleSize,r,i,r,t.length),o=0;for(let f=0;f<t.length;f++){let l=t[f],g=s==null?void 0:s[l];g?(a.copyToOut(f,r,o,g),o+=g.audioBuffer[0].length):o=a.emptyFile(f,o)}for(let f=t.length;f<R.MAX_SOUNDFILE_PARTS;f++)o=a.emptyFile(f,o);return a}initSoundfileMemory(e,t){for(let{name:s,url:n}of this.fSoundfiles)this.loadSoundfile(e,t,s,n)}prepareConvolves(e,t,s,n,r){for(let i of e){let{channels:a,length:o,dataBytes:f,files:l}=i,g=t.alloc(8*a*o),m=t.alloc(f*l.length+56);i.data=m+63&-64,l.forEach((M,B)=>{var P,C;if(new Float64Array(s.buffer,g,a*o).set(he((P=this.fSoundfileBuffers)==null?void 0:P[M],a,o,r*i.ratio)),!((C=n.prepare)==null?void 0:C.call(n,0,i.index,g,i.data+B*f)))throw new Error(`Response ${M} cannot be prepared !`)})}}installConvolves(e,t,s){if(e.length===0)return;let n=new Int32Array(t.buffer);for(let{index:r,data:i,files:a,current:o}of e)n.set([o,a.length,i],s+r>>2)}findConvolve(e){return this.fConvolves.find(t=>t.paths.includes(e))}updateOutputs(){this.fOutputsItems.length>0&&this.fOutputHandler&&this.fOutputsTimer--===0&&(this.fOutputsTimer=5,this.fOutputsItems.forEach(e=>{var t;return(t=this.fOutputHandler)==null?void 0:t.call(this,e,this.getParamValue(e))}))}metadata(e){this.fJSONDsp.meta&&this.fJSONDsp.meta.forEach(t=>e(Object.keys(t)[0],t[Object.keys(t)[0]]))}compute(e,t,s,n){return!1}static growMemoryTo(e,t){let s=e.buffer.byteLength;t>s&&e.grow(Math.ceil((t-s)/65536))}blockFrames(e){if(e===void 0)return this.fBufferSize;if(!Number.isInteger(e)||e<0||e>this.fBufferSize)throw new RangeError(`compute: count must be a whole number of frames in [0, ${this.fBufferSize}], not ${e}`);return e}setOutputParamHandler(e){this.fOutputHandler=e}getOutputParamHandler(){return this.fOutputHandler}callOutputParamHandler(e,t){this.fOutputHandler&&this.fOutputHandler(e,t)}setInputParamHandler(e){this.fInputHandler=e}getInputParamHandler(){return this.fInputHandler}callInputParamHandler(e,t){this.fInputHandler&&this.fInputHandler(e,t)}setComputeHandler(e){this.fComputeHandler=e}getComputeHandler(){return this.fComputeHandler}setPlotHandler(e){this.fPlotHandler=e}getPlotHandler(){return this.fPlotHandler}setNonFiniteHandler(e){this.fNonFiniteHandler=e}getNonFiniteHandler(){return this.fNonFiniteHandler}clearNonFinite(){if(!this.fNonFiniteHandler)return;let e=!1,t=this.getNumOutputs();for(let s=0;s<t;s++){let n=this.fOutChannels[s],r=0;for(let i=0;i<n.length;i++)r+=n[i];if(r-r!==0)for(let i=0;i<n.length;i++){let a=n[i];a-a!==0&&(n[i]=0,e=!0)}}e&&!this.fNonFiniteReported&&(this.fNonFiniteReported=!0,this.fNonFiniteHandler())}getNumInputs(){return-1}getNumOutputs(){return-1}static parseMidiChannel(e){if(!e)return 0;let t,s="";for(let r of e)if(typeof r.options=="string"){let i=r.options.match(/\\[midichannel:([^\\]]*)\\]/);i&&(t=i[1],s="[midichannel] option")}if(t===void 0)for(let r of e)typeof r.midichannel=="string"&&(t=r.midichannel,s="midichannel metadata");if(t===void 0||t.trim()==="")return 0;let n=/^\\s*\\d+\\s*$/.test(t)?Number(t):NaN;return n>=0&&n<=16?n:(console.warn(`Faust: invalid MIDI channel \'${t}\' in ${s}: should be in 1..16, or 0 for all channels`),0)}setMidiChannel(e){this.fMidiChannel=Number.isInteger(e)&&e>=0&&e<=16?e:0}getMidiChannel(){return this.fMidiChannel}acceptMidiStatus(e){return this.fMidiChannel===0||e>=240||(e&15)===this.fMidiChannel-1}midiMessage(e){if(!this.acceptMidiStatus(e[0]))return;this.fPlotHandler&&this.fCachedEvents.push({data:e,type:"midi"});let t=e[0]>>4,s=e[0]&15,n=e[1],r=e[2];if(t===11)return this.ctrlChange(s,n,r);if(t===14)return this.pitchWheel(s,r*128+n);if(t===9)return r>0?this.keyOn(s,n,r):this.keyOff(s,n,r);if(t===8)return this.keyOff(s,n,r)}ctrlChange(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"ctrlChange",data:[e,t,s]}),this.fCtrlLabel[t].length&&this.fCtrlLabel[t].forEach(n=>{let{path:r,chan:i}=n;(i===0||e===i-1)&&(this.setParamValue(r,H.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOn(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOn",data:[e,t,s]}),this.fMidiKeyOnLabel[t].forEach(n=>{let{path:r,chan:i}=n;(i===0||e===i-1)&&(this.setParamValue(r,H.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:i}=n;(i===0||e===i-1)&&(this.setParamValue(r,H.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}keyOff(e,t,s){this.fPlotHandler&&this.fCachedEvents.push({type:"keyOff",data:[e,t,s]}),this.fMidiKeyOffLabel[t].forEach(n=>{let{path:r,chan:i}=n;(i===0||e===i-1)&&(this.setParamValue(r,H.remap(s,0,127,n.min,n.max)),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))}),this.fMidiKeyLabel[t].forEach(n=>{let{path:r,chan:i}=n;(i===0||e===i-1)&&(this.setParamValue(r,0),this.fOutputHandler&&this.fOutputHandler(r,this.getParamValue(r)))})}pitchWheel(e,t){this.fPlotHandler&&this.fCachedEvents.push({type:"pitchWheel",data:[e,t]}),this.fPitchwheelLabel.forEach(s=>{let{path:n,chan:r}=s;(r===0||e===r-1)&&(this.setParamValue(n,H.remap(t,0,16383,s.min,s.max)),this.fOutputHandler&&this.fOutputHandler(n,this.getParamValue(n)))})}setParamValue(e,t){}getParamValue(e){return 0}getParams(){return this.fInputsItems}getMeta(){return this.fJSONDsp}getJSON(){return JSON.stringify(this.getMeta())}getUI(){return this.fJSONDsp.ui}getDescriptors(){return this.fDescriptor}hasSoundfiles(){return this.fSoundfiles.length>0}startSensors(){this.startSensors()}stopSensors(){this.stopSensors()}init(){}instanceInit(){}instanceClear(){}instanceConstants(){}instanceResetUserInterface(){}start(){this.fProcessing=!0}stop(){this.fProcessing=!1}destroy(){this.fDestroyed=!0,this.fOutputHandler=null,this.fInputHandler=null,this.fComputeHandler=null,this.fPlotHandler=null}};y(H,"FaustBaseWebAudioDsp"),H.gDebug=!1;var U=H,ae=class ae extends U{constructor(t,s,n,r,i){super(n,r,i);this.fRenderSlice=y((t,s)=>{this.setBufferOffset(t),this.fInstance.api.compute(this.fDSP,s,this.fAudioInputs,this.fAudioOutputs)},"fRenderSlice");if(this.fInstance=t,this.fSampleRate=s,this.fJSONDsp=JSON.parse(this.fInstance.json),this.fMidiChannel=U.parseMidiChannel(this.fJSONDsp.meta),U.parseUI(this.fJSONDsp.ui,this.fUICallback),this.fEndMemory=this.initMemory(),this.fInstance.api.init(this.fDSP,s),this.fSoundfiles.length>0){let a=new j(this.fInstance.memory,this.fEndMemory);this.initSoundfileMemory(a,this.fDSP)}if(this.fConvolves.length>0){let a=new j(this.fInstance.memory,this.fSoundfiles.length>0?this.fInstance.memory.buffer.byteLength:this.fEndMemory);this.prepareConvolves(this.fConvolves,a,this.fInstance.memory,this.fInstance.api,s),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP)}}init(){this.fInstance.api.init(this.fDSP,this.fSampleRate),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP)}instanceInit(){this.fInstance.api.instanceInit(this.fDSP,this.fSampleRate)}instanceClear(){this.fInstance.api.instanceClear(this.fDSP)}instanceConstants(){this.fInstance.api.instanceConstants(this.fDSP,this.fSampleRate)}instanceResetUserInterface(){this.fInstance.api.instanceResetUserInterface(this.fDSP)}initMemory(){this.fDSP=0;let t=this.fJSONDsp.size;this.fAudioInputs=t,this.fAudioOutputs=this.fAudioInputs+this.getNumInputs()*this.fPtrSize;let s=this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize,n=s+this.getNumInputs()*this.fBufferSize*this.fSampleSize,r=n+this.getNumOutputs()*this.fBufferSize*this.fSampleSize;U.growMemoryTo(this.fInstance.memory,r);let i=this.fInstance.memory.buffer,a=new Int32Array(i),o=this.fSampleSize===4?new Float32Array(i):new Float64Array(i);if(this.getNumInputs()>0){for(let l=0;l<this.getNumInputs();l++)a[(this.fAudioInputs>>2)+l]=s+this.fBufferSize*this.fSampleSize*l;let f=a.subarray(this.fAudioInputs>>2,this.fAudioInputs+this.getNumInputs()*this.fPtrSize>>2);for(let l=0;l<this.getNumInputs();l++)this.fInChannels[l]=o.subarray(f[l]>>Math.log2(this.fSampleSize),f[l]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}if(this.getNumOutputs()>0){for(let l=0;l<this.getNumOutputs();l++)a[(this.fAudioOutputs>>2)+l]=n+this.fBufferSize*this.fSampleSize*l;let f=a.subarray(this.fAudioOutputs>>2,this.fAudioOutputs+this.getNumOutputs()*this.fPtrSize>>2);for(let l=0;l<this.getNumOutputs();l++)this.fOutChannels[l]=o.subarray(f[l]>>Math.log2(this.fSampleSize),f[l]+this.fBufferSize*this.fSampleSize>>Math.log2(this.fSampleSize))}this.fHEAP32=a,this.fInBase=[];for(let f=0;f<this.getNumInputs();f++)this.fInBase[f]=a[(this.fAudioInputs>>2)+f];this.fOutBase=[];for(let f=0;f<this.getNumOutputs();f++)this.fOutBase[f]=a[(this.fAudioOutputs>>2)+f];return r}toString(){return`============== Mono Memory layout ==============\n        this.fBufferSize: ${this.fBufferSize}\n        this.fJSONDsp.size: ${this.fJSONDsp.size}\n        this.fAudioInputs: ${this.fAudioInputs}\n        this.fAudioOutputs: ${this.fAudioOutputs}\n        this.fDSP: ${this.fDSP}`}compute(t,s,n,r){if(this.fDestroyed)return!1;let i=this.blockFrames(r);if(!this.fProcessing)return this.applyEvents(n),!0;if(this.fFirstCall&&(this.initMemory(),this.fFirstCall=!1),typeof t=="function")t(this.fInChannels);else{if(this.getNumInputs()>0&&(!t||!t[0]||t[0].length===0))return this.applyEvents(n),!0;if(this.getNumOutputs()>0&&typeof s!="function"&&(!s||!s[0]||s[0].length===0))return this.applyEvents(n),!0;if(t!==void 0)for(let o=0;o<Math.min(this.getNumInputs(),t.length);o++)this.fInChannels[o].set(t[o])}this.fComputeHandler&&this.fComputeHandler(i),this.renderBlock(n,this.fRenderSlice,i),this.updateOutputs(),this.clearNonFinite();let a=this.fOutChannels;if(typeof s=="function")s(this.fOutChannels);else{for(let o=0;o<Math.min(this.getNumOutputs(),s.length);o++){let f=this.fOutChannels[o];s[o].set(f)}a=s}return this.fPlotHandler&&(this.fPlotHandler(a,this.fBufferNum++,this.fCachedEvents.length?this.fCachedEvents:void 0),this.fCachedEvents=[]),!0}metadata(t){super.metadata(t)}getNumInputs(){return this.fInstance.api.getNumInputs(this.fDSP)}getNumOutputs(){return this.fInstance.api.getNumOutputs(this.fDSP)}setParamValue(t,s){let n=this.findConvolve(t);if(n)return n.current=Math.trunc(s),this.installConvolves(this.fConvolves,this.fInstance.memory,this.fDSP);let r=this.fPathTable[t];if(r===void 0)return this.warnUnknownPath(t,"ignored");this.fPlotHandler&&this.fCachedEvents.push({type:"param",data:{path:t,value:s}}),this.fInstance.api.setParamValue(this.fDSP,r,s),this.callInputParamHandler(t,this.getParamValue(t))}getParamValue(t){let s=this.findConvolve(t);if(s)return s.current;let n=this.fPathTable[t];return n===void 0?(this.warnUnknownPath(t,"returning 0"),0):this.fInstance.api.getParamValue(this.fDSP,n)}getMeta(){return this.fJSONDsp}getJSON(){return this.fInstance.json}getDescriptors(){return this.fDescriptor}getUI(){return this.fJSONDsp.ui}};y(ae,"FaustMonoWebAudioDsp");var K=ae;fe({FaustBaseWebAudioDsp:U,FaustMonoWebAudioDsp:K,FaustWasmInstantiator:le,FaustAudioWorkletProcessorCommunicator:J,FFTUtils},faustData);})();\n';
+
+// src/worklet/sharedProcessorNames.ts
+var kSharedMonoProcessor = "faustwasm-mono";
+var kSharedPolyProcessor = "faustwasm-poly";
+var kSharedFFTProcessor = "faustwasm-fft";
+
 // src/FaustDspGenerator.ts
+var createWorkletNode = (processorName, create, usualCause = "") => {
+  try {
+    return create();
+  } catch (error) {
+    throw new Error(
+      `Faust: the AudioWorkletProcessor "${processorName}" did not register. The module loaded, so the failure happened while it ran \u2014 its error is reported in the AudioWorklet scope and appears in the browser console above this one.${usualCause ? ` ${usualCause}` : ""} Original error: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+};
+var gSharedWorkletModules = /* @__PURE__ */ new WeakMap();
+var addSharedWorkletModule = (context, url, expected = kProcessorModule) => {
+  const key = String(url);
+  let modules = gSharedWorkletModules.get(context);
+  if (!modules) {
+    modules = /* @__PURE__ */ new Map();
+    gSharedWorkletModules.set(context, modules);
+  }
+  let added = modules.get(key);
+  if (!added) {
+    const forget = modules;
+    added = context.audioWorklet.addModule(key).catch((error) => {
+      forget.delete(key);
+      const failure = new Error(
+        `Faust: the AudioWorklet module at ${key} did not load. It has to be ${expected}, served as JavaScript, from an origin the page's Content Security Policy allows in script-src. Original error: ${error instanceof Error ? error.message : String(error)}`
+      );
+      failure.cause = error;
+      throw failure;
+    });
+    modules.set(key, added);
+  }
+  return added;
+};
+var isFFTUtils = (x) => typeof x === "function" || typeof (x == null ? void 0 : x.getFFT) === "function";
+var kProcessorModule = "dist/worklet/faust-processor.js of the same version of @grame/faustwasm";
+var kFFTProcessorModule = "a module that imports dist/worklet/faust-fft-processor.js of the same version of @grame/faustwasm and calls registerFaustFFTProcessor with its FFTUtils, under the processorName given to createFFTNode if any";
+var sharedModuleCause = (url, expected = kProcessorModule) => `The module at ${String(url)} has to be ${expected}.`;
 var _FaustMonoDspGenerator = class _FaustMonoDspGenerator {
   constructor() {
     this.factory = null;
@@ -6300,7 +6848,30 @@ var _FaustMonoDspGenerator = class _FaustMonoDspGenerator {
     if (!map) return [];
     return Object.keys(map);
   }
-  async createNode(context, name = this.name, factory = this.factory, sp = false, bufferSize = 1024, processorName = (factory == null ? void 0 : factory.shaKey) || name, processorOptions = {}) {
+  createNode(context, nameOrOptions, ...rest) {
+    if (nameOrOptions === null || typeof nameOrOptions !== "object")
+      return this.createNodeAux(context, nameOrOptions, ...rest);
+    const {
+      name,
+      factory,
+      sp,
+      bufferSize,
+      processorName,
+      processorOptions,
+      workletURL
+    } = nameOrOptions;
+    return this.createNodeAux(
+      context,
+      name,
+      factory,
+      sp,
+      bufferSize,
+      processorName,
+      processorOptions,
+      workletURL
+    );
+  }
+  async createNodeAux(context, name = this.name, factory = this.factory, sp = false, bufferSize = 1024, processorName = (factory == null ? void 0 : factory.shaKey) || name, processorOptions = {}, workletURL) {
     var _a, _b;
     if (!factory)
       throw new Error(
@@ -6330,6 +6901,23 @@ var _FaustMonoDspGenerator = class _FaustMonoDspGenerator {
       Object.setPrototypeOf(sp2, FaustMonoScriptProcessorNode.prototype);
       sp2.setupNode(monoDsp);
       return sp2;
+    } else if (workletURL) {
+      await addSharedWorkletModule(context, workletURL);
+      const node = createWorkletNode(
+        kSharedMonoProcessor,
+        () => new FaustMonoAudioWorkletNode(context, {
+          sharedProcessor: true,
+          processorOptions: {
+            factory,
+            sampleSize,
+            ...processorOptions,
+            // Last: the processor the node is made of
+            name: kSharedMonoProcessor
+          }
+        }),
+        sharedModuleCause(workletURL)
+      );
+      return node;
     } else {
       if (!_FaustMonoDspGenerator.gWorkletProcessors.has(context))
         _FaustMonoDspGenerator.gWorkletProcessors.set(
@@ -6345,34 +6933,10 @@ const faustData = ${JSON.stringify({
           dspMeta: meta,
           poly: false
         })};
-// Implementation needed classes of functions
-var ${FaustDspInstance.name} = ${FaustDspInstance.toString()}
-var FaustDspInstance = ${FaustDspInstance.name};
-var ${FaustBaseWebAudioDsp.name} = ${FaustBaseWebAudioDsp.toString()}
-var FaustBaseWebAudioDsp = ${FaustBaseWebAudioDsp.name};
-var ${FaustMonoWebAudioDsp.name} = ${FaustMonoWebAudioDsp.toString()}
-var FaustMonoWebAudioDsp = ${FaustMonoWebAudioDsp.name};
-var ${FaustWasmInstantiator_default.name} = ${FaustWasmInstantiator_default.toString()}
-var FaustWasmInstantiator = ${FaustWasmInstantiator_default.name};
-var ${Soundfile.name} = ${Soundfile.toString()}
-var Soundfile = ${Soundfile.name};
-var ${WasmAllocator.name} = ${WasmAllocator.toString()}
-var WasmAllocator = ${WasmAllocator.name};
-var ${FaustSensors.name} = ${FaustSensors.toString()}
-var FaustSensors = ${FaustSensors.name};
-var ${FaustAudioWorkletCommunicator.name} = ${FaustAudioWorkletCommunicator.toString()}
-var FaustAudioWorkletCommunicator = ${FaustAudioWorkletCommunicator.name};
-var ${FaustAudioWorkletProcessorCommunicator.name} = ${FaustAudioWorkletProcessorCommunicator.toString()}
-var FaustAudioWorkletProcessorCommunicator = ${FaustAudioWorkletProcessorCommunicator.name};
-// Put them in dependencies
-const dependencies = {
-    FaustBaseWebAudioDsp,
-    FaustMonoWebAudioDsp,
-    FaustWasmInstantiator,
-    FaustAudioWorkletProcessorCommunicator
-};
-// Generate the actual AudioWorkletProcessor code
-(${FaustAudioWorkletProcessor_default.toString()})(dependencies, faustData);
+// The processor itself, bundled at this package's build time into one
+// self-contained string (see build-worklets.js), so that no bundler minifying
+// the application can break its internal references.
+${monoProcessorSource}
 `;
         const url = URL.createObjectURL(
           new Blob([processorCode], { type: "text/javascript" })
@@ -6380,19 +6944,52 @@ const dependencies = {
         await context.audioWorklet.addModule(url);
         (_b = _FaustMonoDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _b.add(processorName);
       }
-      const node = new FaustMonoAudioWorkletNode(context, {
-        processorOptions: {
-          name: processorName,
-          factory,
-          sampleSize,
-          ...processorOptions
-        }
-      });
+      const node = createWorkletNode(
+        processorName,
+        () => new FaustMonoAudioWorkletNode(context, {
+          processorOptions: {
+            name: processorName,
+            factory,
+            sampleSize,
+            ...processorOptions
+          }
+        })
+      );
       return node;
     }
   }
-  async createFFTNode(context, fftUtils, name = this.name, factory = this.factory, fftOptions = {}, processorName = (factory == null ? void 0 : factory.shaKey) ? `${factory.shaKey}_fft` : name, processorOptions = {}) {
-    var _a, _b;
+  createFFTNode(context, fftUtilsOrOptions, ...rest) {
+    if (isFFTUtils(fftUtilsOrOptions))
+      return this.createFFTNodeAux(context, fftUtilsOrOptions, ...rest);
+    const {
+      fftUtils,
+      name,
+      factory,
+      fftOptions,
+      processorName,
+      processorOptions,
+      workletURL
+    } = fftUtilsOrOptions;
+    if (!workletURL && !fftUtils)
+      return Promise.reject(
+        new TypeError(
+          "Faust: createFFTNode needs fftUtils, or a workletURL whose module brings its own"
+        )
+      );
+    return this.createFFTNodeAux(
+      context,
+      fftUtils,
+      name,
+      factory,
+      fftOptions,
+      // The shared processor goes by its own name, unless the module
+      // registered it under another
+      processorName != null ? processorName : workletURL ? kSharedFFTProcessor : void 0,
+      processorOptions,
+      workletURL
+    );
+  }
+  async createFFTNodeAux(context, fftUtils, name = this.name, factory = this.factory, fftOptions = {}, processorName = (factory == null ? void 0 : factory.shaKey) ? `${factory.shaKey}_fft` : name, processorOptions = {}, workletURL) {
     if (!factory)
       throw new Error(
         "Code is not compiled, please define the factory or call `await this.compile()` first."
@@ -6404,64 +7001,43 @@ const dependencies = {
       factory.soundfiles || {},
       context
     );
-    if (!_FaustMonoDspGenerator.gWorkletProcessors.has(context))
-      _FaustMonoDspGenerator.gWorkletProcessors.set(context, /* @__PURE__ */ new Set());
-    if (!((_a = _FaustMonoDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _a.has(processorName))) {
-      const processorCode = `
-// DSP name and JSON string for DSP are generated
-const faustData = ${JSON.stringify({
-        processorName,
-        dspName: name,
-        dspMeta: meta,
-        fftOptions
-      })};
-// Implementation needed classes of functions
-var ${FaustDspInstance.name} = ${FaustDspInstance.toString()}
-var FaustDspInstance = ${FaustDspInstance.name};
-var ${FaustBaseWebAudioDsp.name} = ${FaustBaseWebAudioDsp.toString()}
-var FaustBaseWebAudioDsp = ${FaustBaseWebAudioDsp.name};
-var ${FaustMonoWebAudioDsp.name} = ${FaustMonoWebAudioDsp.toString()}
-var FaustMonoWebAudioDsp = ${FaustMonoWebAudioDsp.name};
-var ${FaustWasmInstantiator_default.name} = ${FaustWasmInstantiator_default.toString()}
-var FaustWasmInstantiator = ${FaustWasmInstantiator_default.name};
-var ${Soundfile.name} = ${Soundfile.toString()}
-var Soundfile = ${Soundfile.name};
-var ${WasmAllocator.name} = ${WasmAllocator.toString()}
-var WasmAllocator = ${WasmAllocator.name};
-var ${FaustSensors.name} = ${FaustSensors.toString()}
-var FaustSensors = ${FaustSensors.name};
-var ${FaustAudioWorkletCommunicator.name} = ${FaustAudioWorkletCommunicator.toString()}
-var FaustAudioWorkletCommunicator = ${FaustAudioWorkletCommunicator.name};
-var ${FaustAudioWorkletProcessorCommunicator.name} = ${FaustAudioWorkletProcessorCommunicator.toString()}
-var FaustAudioWorkletProcessorCommunicator = ${FaustAudioWorkletProcessorCommunicator.name};
-var FFTUtils = ${fftUtils.toString()}
-// Put them in dependencies
-const dependencies = {
-    FaustBaseWebAudioDsp,
-    FaustMonoWebAudioDsp,
-    FaustWasmInstantiator,
-    FaustAudioWorkletProcessorCommunicator,
-    FFTUtils
-};
-// Generate the actual AudioWorkletProcessor code
-(${FaustFFTAudioWorkletProcessor_default.toString()})(dependencies, faustData);
-`;
-      const url = URL.createObjectURL(
-        new Blob([processorCode], { type: "text/javascript" })
+    let node;
+    if (workletURL) {
+      await addSharedWorkletModule(
+        context,
+        workletURL,
+        kFFTProcessorModule
       );
-      await context.audioWorklet.addModule(url);
-      (_b = _FaustMonoDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _b.add(processorName);
-    }
-    const node = new FaustMonoAudioWorkletNode(context, {
-      channelCount: Math.max(1, Math.ceil(meta.inputs / 3)),
-      outputChannelCount: [Math.ceil(meta.outputs / 2)],
-      processorOptions: {
-        name: processorName,
+      node = createWorkletNode(
+        processorName,
+        () => new FaustMonoAudioWorkletNode(context, {
+          channelCount: Math.max(1, Math.ceil(meta.inputs / 3)),
+          outputChannelCount: [Math.ceil(meta.outputs / 2)],
+          sharedProcessor: true,
+          processorOptions: {
+            factory,
+            sampleSize,
+            ...processorOptions,
+            // Last: the processor the node is made of
+            name: processorName
+          }
+        }),
+        sharedModuleCause(workletURL, kFFTProcessorModule)
+      );
+    } else {
+      node = await this.createFFTBlobNode(
+        context,
+        fftUtils,
+        name,
         factory,
+        meta,
         sampleSize,
-        ...processorOptions
-      }
-    });
+        fftOptions,
+        processorName,
+        processorOptions
+      );
+    }
+    if (!node) return node;
     if (fftOptions.fftSize) {
       const param = node.parameters.get("fftSize");
       if (param) param.value = fftOptions.fftSize;
@@ -6479,6 +7055,48 @@ const dependencies = {
       if (param) param.value = +fftOptions.noIFFT;
     }
     return node;
+  }
+  /** The FFT node of a processor module loaded from a `blob:` URL */
+  async createFFTBlobNode(context, fftUtils, name, factory, meta, sampleSize, fftOptions, processorName, processorOptions) {
+    var _a, _b;
+    if (!_FaustMonoDspGenerator.gWorkletProcessors.has(context))
+      _FaustMonoDspGenerator.gWorkletProcessors.set(context, /* @__PURE__ */ new Set());
+    if (!((_a = _FaustMonoDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _a.has(processorName))) {
+      const processorCode = `
+// DSP name and JSON string for DSP are generated
+const faustData = ${JSON.stringify({
+        processorName,
+        dspName: name,
+        dspMeta: meta,
+        fftOptions
+      })};
+// The caller's FFT implementation
+var FFTUtils = ${fftUtils.toString()};
+// The processor itself, bundled at this package's build time into one
+// self-contained string (see build-worklets.js), so that no bundler minifying
+// the application can break its internal references.
+${fftProcessorSource}
+`;
+      const url = URL.createObjectURL(
+        new Blob([processorCode], { type: "text/javascript" })
+      );
+      await context.audioWorklet.addModule(url);
+      (_b = _FaustMonoDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _b.add(processorName);
+    }
+    return createWorkletNode(
+      processorName,
+      () => new FaustMonoAudioWorkletNode(context, {
+        channelCount: Math.max(1, Math.ceil(meta.inputs / 3)),
+        outputChannelCount: [Math.ceil(meta.outputs / 2)],
+        processorOptions: {
+          name: processorName,
+          factory,
+          sampleSize,
+          ...processorOptions
+        }
+      }),
+      "The `FFTUtils` class passed to `createFFTNode` runs there too, from its source text alone: it may not refer to anything outside its own body."
+    );
   }
   async createAudioWorkletProcessor(name = this.name, factory = this.factory, processorName = (factory == null ? void 0 : factory.shaKey) || name) {
     if (!factory)
@@ -6659,7 +7277,36 @@ process = adaptorIns(dsp_code.process) : dsp_code.effect : adaptorOuts(dsp_code.
     const effectMap = SoundfileReader_default.findSoundfilesFromMeta(effectMeta);
     return Object.keys({ ...effectMap, ...map });
   }
-  async createNode(context, voices, name = this.name, voiceFactory = this.voiceFactory, mixerModule = this.mixerModule, effectFactory = this.effectFactory, sp = false, bufferSize = 1024, processorName = ((voiceFactory == null ? void 0 : voiceFactory.shaKey) || "") + ((effectFactory == null ? void 0 : effectFactory.shaKey) || "") || `${name}_poly`, processorOptions = {}) {
+  createNode(context, voicesOrOptions, ...rest) {
+    if (voicesOrOptions === null || typeof voicesOrOptions !== "object")
+      return this.createNodeAux(context, voicesOrOptions, ...rest);
+    const {
+      voices,
+      name,
+      voiceFactory,
+      mixerModule,
+      effectFactory,
+      sp,
+      bufferSize,
+      processorName,
+      processorOptions,
+      workletURL
+    } = voicesOrOptions;
+    return this.createNodeAux(
+      context,
+      voices,
+      name,
+      voiceFactory,
+      mixerModule,
+      effectFactory,
+      sp,
+      bufferSize,
+      processorName,
+      processorOptions,
+      workletURL
+    );
+  }
+  async createNodeAux(context, voices, name = this.name, voiceFactory = this.voiceFactory, mixerModule = this.mixerModule, effectFactory = this.effectFactory, sp = false, bufferSize = 1024, processorName = ((voiceFactory == null ? void 0 : voiceFactory.shaKey) || "") + ((effectFactory == null ? void 0 : effectFactory.shaKey) || "") || `${name}_poly`, processorOptions = {}, workletURL) {
     var _a, _b;
     if (!voiceFactory)
       throw new Error(
@@ -6695,7 +7342,8 @@ process = adaptorIns(dsp_code.process) : dsp_code.effect : adaptorOuts(dsp_code.
         context.sampleRate,
         sampleSize,
         bufferSize,
-        soundfiles
+        soundfiles,
+        processorOptions.stopLevel
       );
       const sp2 = context.createScriptProcessor(
         bufferSize,
@@ -6705,6 +7353,26 @@ process = adaptorIns(dsp_code.process) : dsp_code.effect : adaptorOuts(dsp_code.
       Object.setPrototypeOf(sp2, FaustPolyScriptProcessorNode.prototype);
       sp2.setupNode(polyDsp);
       return sp2;
+    } else if (workletURL) {
+      await addSharedWorkletModule(context, workletURL);
+      const node = createWorkletNode(
+        kSharedPolyProcessor,
+        () => new FaustPolyAudioWorkletNode(context, {
+          sharedProcessor: true,
+          processorOptions: {
+            voiceFactory,
+            mixerModule,
+            voices,
+            sampleSize,
+            effectFactory: effectFactory || void 0,
+            ...processorOptions,
+            // Last: the processor the node is made of
+            name: kSharedPolyProcessor
+          }
+        }),
+        sharedModuleCause(workletURL)
+      );
+      return node;
     } else {
       if (!_FaustPolyDspGenerator.gWorkletProcessors.has(context))
         _FaustPolyDspGenerator.gWorkletProcessors.set(
@@ -6721,36 +7389,10 @@ const faustData = ${JSON.stringify({
           poly: true,
           effectMeta
         })};
-// Implementation needed classes of functions
-var ${FaustDspInstance.name} = ${FaustDspInstance.toString()}
-var FaustDspInstance = ${FaustDspInstance.name};
-var ${FaustBaseWebAudioDsp.name} = ${FaustBaseWebAudioDsp.toString()}
-var FaustBaseWebAudioDsp = ${FaustBaseWebAudioDsp.name};
-var ${FaustPolyWebAudioDsp.name} = ${FaustPolyWebAudioDsp.toString()}
-var FaustPolyWebAudioDsp = ${FaustPolyWebAudioDsp.name};
-var ${FaustWebAudioDspVoice.name} = ${FaustWebAudioDspVoice.toString()}
-var FaustWebAudioDspVoice = ${FaustWebAudioDspVoice.name};
-var ${FaustWasmInstantiator_default.name} = ${FaustWasmInstantiator_default.toString()}
-var FaustWasmInstantiator = ${FaustWasmInstantiator_default.name};
-var ${Soundfile.name} = ${Soundfile.toString()}
-var Soundfile = ${Soundfile.name};
-var ${WasmAllocator.name} = ${WasmAllocator.toString()}
-var WasmAllocator = ${WasmAllocator.name};
-var ${FaustSensors.name} = ${FaustSensors.toString()}
-var FaustSensors = ${FaustSensors.name};
-var ${FaustAudioWorkletCommunicator.name} = ${FaustAudioWorkletCommunicator.toString()}
-var FaustAudioWorkletCommunicator = ${FaustAudioWorkletCommunicator.name};
-var ${FaustAudioWorkletProcessorCommunicator.name} = ${FaustAudioWorkletProcessorCommunicator.toString()}
-var FaustAudioWorkletProcessorCommunicator = ${FaustAudioWorkletProcessorCommunicator.name};
-// Put them in dependencies
-const dependencies = {
-    FaustBaseWebAudioDsp,
-    FaustPolyWebAudioDsp,
-    FaustWasmInstantiator,
-    FaustAudioWorkletProcessorCommunicator
-};
-// Generate the actual AudioWorkletProcessor code
-(${FaustAudioWorkletProcessor_default.toString()})(dependencies, faustData);
+// The processor itself, bundled at this package's build time into one
+// self-contained string (see build-worklets.js), so that no bundler minifying
+// the application can break its internal references.
+${polyProcessorSource}
 `;
         const url = URL.createObjectURL(
           new Blob([processorCode], { type: "text/javascript" })
@@ -6758,9 +7400,9 @@ const dependencies = {
         await context.audioWorklet.addModule(url);
         (_b = _FaustPolyDspGenerator.gWorkletProcessors.get(context)) == null ? void 0 : _b.add(processorName);
       }
-      let node;
-      try {
-        node = new FaustPolyAudioWorkletNode(context, {
+      const node = createWorkletNode(
+        processorName,
+        () => new FaustPolyAudioWorkletNode(context, {
           processorOptions: {
             name: processorName,
             voiceFactory,
@@ -6770,12 +7412,9 @@ const dependencies = {
             effectFactory: effectFactory || void 0,
             ...processorOptions
           }
-        });
-      } catch (error) {
-        throw new Error(
-          `Faust: the AudioWorkletProcessor "${processorName}" did not register. The module loaded, so the failure happened inside registerProcessor \u2014 its error is reported in the AudioWorklet scope and appears in the browser console above this one. A duplicate control path shared between \`process\` and \`effect\` is the usual cause. Original error: ${error instanceof Error ? error.message : String(error)}`
-        );
-      }
+        }),
+        "A duplicate control path shared between `process` and `effect` is the usual cause."
+      );
       return node;
     }
   }
@@ -6807,7 +7446,7 @@ const dependencies = {
     );
     return Processor;
   }
-  async createOfflineProcessor(sampleRate, bufferSize, voices, voiceFactory = this.voiceFactory, mixerModule = this.mixerModule, effectFactory = this.effectFactory, context) {
+  async createOfflineProcessor(sampleRate, bufferSize, voices, voiceFactory = this.voiceFactory, mixerModule = this.mixerModule, effectFactory = this.effectFactory, context, stopLevel) {
     if (!voiceFactory)
       throw new Error(
         "Code is not compiled, please define the factory or call `await this.compile()` first."
@@ -6843,7 +7482,8 @@ const dependencies = {
       sampleRate,
       sampleSize,
       bufferSize,
-      soundfiles
+      soundfiles,
+      stopLevel
     );
     return new FaustPolyOfflineProcessor(polyDsp, bufferSize);
   }
@@ -6900,13 +7540,13 @@ var _FaustDspGenerator = class _FaustDspGenerator {
       return { midi: false, nvoices: -1 };
     }
   }
-  /**
-   * Compile DSP code, inspect metadata for [nvoices:] (and optionally [midi:on]), and build either a mono
-   * or poly WebAudio node (ScriptProcessor or AudioWorklet depending on `sp`). Compilation uses a shared,
-   * lazily-created libfaust instance to avoid repeatedly instantiating the WASM compiler.
-   */
-  async createFaustNode(context, name, code, sp, bufferSize) {
+  async createFaustNode(context, nameOrOptions, code, sp, bufferSize) {
+    const options = nameOrOptions !== null && typeof nameOrOptions === "object" ? nameOrOptions : { name: nameOrOptions, code, sp, bufferSize };
+    return this.createFaustNodeAux(context, options);
+  }
+  async createFaustNodeAux(context, { name, code, sp, bufferSize, workletURL, compiler }) {
     const getCompiler = async () => {
+      if (compiler) return compiler;
       if (!_FaustDspGenerator.compilerPromise) {
         const baseURL = (typeof document !== "undefined" ? "src" in (document.currentScript || {}) ? document.currentScript.src : document.baseURI : void 0) || (typeof window !== "undefined" ? window.location.href : void 0);
         if (!baseURL)
@@ -6927,10 +7567,10 @@ var _FaustDspGenerator = class _FaustDspGenerator {
     };
     const args = "-ftz 2";
     try {
-      const compiler = await getCompiler();
+      const compiler2 = await getCompiler();
       const monoGenerator = new FaustMonoDspGenerator();
       const compiledMono = await monoGenerator.compile(
-        compiler,
+        compiler2,
         name,
         code,
         args
@@ -6942,30 +7582,26 @@ var _FaustDspGenerator = class _FaustDspGenerator {
       if (nvoices > 0) {
         const polyGenerator = new FaustPolyDspGenerator();
         const compiledPoly = await polyGenerator.compile(
-          compiler,
+          compiler2,
           name,
           code,
           args
         );
         if (!compiledPoly) return null;
-        return await polyGenerator.createNode(
-          context,
-          nvoices,
+        return await polyGenerator.createNode(context, {
+          voices: nvoices,
           name,
-          void 0,
-          void 0,
-          void 0,
           sp,
-          bufferSize
-        );
+          bufferSize,
+          workletURL
+        });
       }
-      return await monoGenerator.createNode(
-        context,
+      return await monoGenerator.createNode(context, {
         name,
-        void 0,
         sp,
-        bufferSize
-      );
+        bufferSize,
+        workletURL
+      });
     } catch (e) {
       console.error(e);
       return null;
@@ -6974,6 +7610,74 @@ var _FaustDspGenerator = class _FaustDspGenerator {
 };
 _FaustDspGenerator.compilerPromise = null;
 var FaustDspGenerator = _FaustDspGenerator;
+
+// src/loadFaustModule.ts
+var readFile = async (file, what) => {
+  const source = await file;
+  if (typeof source === "string" || source instanceof URL) {
+    const response = await fetch(source);
+    if (!response.ok)
+      throw new Error(
+        `Faust: cannot fetch ${what} from ${String(source)}: ${response.status} ${response.statusText}`
+      );
+    return response.arrayBuffer();
+  }
+  if (ArrayBuffer.isView(source))
+    return new Uint8Array(
+      source.buffer,
+      source.byteOffset,
+      source.byteLength
+    ).slice().buffer;
+  if (source instanceof ArrayBuffer || typeof SharedArrayBuffer !== "undefined" && source instanceof SharedArrayBuffer)
+    return new Uint8Array(source).slice().buffer;
+  if (source && typeof source.arrayBuffer === "function") {
+    const response = source;
+    if (response.ok === false)
+      throw new Error(
+        `Faust: cannot read ${what} from a response with status ${response.status} ${response.statusText}`
+      );
+    return source.arrayBuffer();
+  }
+  throw new TypeError(
+    `Faust: ${what} must be an ArrayBuffer, a typed array, a Blob, a Response or a URL`
+  );
+};
+var instantiateFaustModule = async (FaustModule, files) => {
+  if (typeof FaustModule !== "function")
+    throw new TypeError(
+      "Faust: instantiateFaustModule takes the FaustModule function of libfaust-wasm first"
+    );
+  if (!files || files.wasm == null || files.data == null)
+    throw new TypeError(
+      "Faust: instantiateFaustModule needs both files, { wasm, data }"
+    );
+  const [wasmBinary, dataBinary] = await Promise.all([
+    readFile(files.wasm, "libfaust-wasm.wasm"),
+    readFile(files.data, "libfaust-wasm.data")
+  ]);
+  const g = globalThis;
+  const inWorklet = !!g.AudioWorkletGlobalScope;
+  if (inWorklet) {
+    g.importScripts = () => {
+    };
+    g.self = { location: { href: "" } };
+  }
+  try {
+    return await FaustModule({
+      // Given, so the loader fetches neither file itself: where it would
+      // look for them depends on the page, not on this package.
+      wasmBinary,
+      // libfaust-wasm preloads a single package, its .data file
+      getPreloadedPackage: () => dataBinary
+    });
+  } finally {
+    if (inWorklet) {
+      delete g.importScripts;
+      delete g.self;
+    }
+  }
+};
+var loadFaustModule_default = instantiateFaustModule;
 export {
   FaustAudioWorkletNode,
   FaustBaseWebAudioDsp,
@@ -7005,6 +7709,7 @@ export {
   ab2str,
   FaustAudioWorkletProcessor_default as getFaustAudioWorkletProcessor,
   FaustFFTAudioWorkletProcessor_default as getFaustFFTAudioWorkletProcessor,
+  loadFaustModule_default as instantiateFaustModule,
   instantiateFaustModuleFromFile_default as instantiateFaustModuleFromFile,
   str2ab
 };

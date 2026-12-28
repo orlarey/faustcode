@@ -38,7 +38,7 @@ import {
 } from './sessions.js';
 import { getFaust } from './faust.js';
 import { makeZip } from './zip.js';
-import { injectLibsIntoFs, isLibFilename, LIB_INCLUDE_ARG } from './lib-inject.js';
+import { injectLibsIntoFs, isLibFilename, COMPILE_ARGS } from './lib-inject.js';
 import { attachSubmission, libSessionsForCompile, normalizeSource, clearFiles } from './files.js';
 
 // ---------------------------------------------------------------------
@@ -164,7 +164,7 @@ async function compileAndStore(rawCode, filename, fileId = null, mode = 'open', 
   }
 
   // Inject any current .lib sessions into the dedicated user libs
-  // dir ; LIB_INCLUDE_ARG (below) makes Faust search there before
+  // dir ; COMPILE_ARGS (below) makes Faust search there before
   // falling back to the stock /usr/share/faust/ libs.
   injectLibsIntoFs(fs, libSessionsForCompile());
 
@@ -184,7 +184,7 @@ async function compileAndStore(rawCode, filename, fileId = null, mode = 'open', 
   // leak out of the shim.
   let svgOk = false;
   try {
-    svgOk = compiler.generateAuxFiles(name, code, `-lang wasm -o binary -svg ${LIB_INCLUDE_ARG}`);
+    svgOk = compiler.generateAuxFiles(name, code, `-lang wasm -o binary -svg ${COMPILE_ARGS}`);
   } catch (err) {
     errors = compiler.getErrorMessage() || (err && err.message) || 'compilation threw';
   }
@@ -441,7 +441,7 @@ async function handleVersion() {
 }
 
 function handleAppVersion() {
-  return ok({ version: '0.32.0' });
+  return ok({ version: '0.33.0' });
 }
 
 function handleFaustHelp() {

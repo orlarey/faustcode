@@ -50,7 +50,7 @@ import { encodeFloat32Wav, computePeakRms, bytesToBase64 } from './wav-encode.js
 import { buildSpectrumSummary } from './spectrum.js';
 import { buildAudioMetrics } from './audio-metrics.js';
 import { buildSpectrumSeries } from './spectrum-series.js';
-import { injectLibsIntoFs, isLibFilename, LIB_INCLUDE_ARG } from './lib-inject.js';
+import { injectLibsIntoFs, isLibFilename, COMPILE_ARGS } from './lib-inject.js';
 import { attachSubmission, libSessionsForCompile, normalizeSource } from './files.js';
 
 /**
@@ -179,7 +179,7 @@ async function compileSubmission(args) {
   // A .lib file keeps its versions ; only the current version of each
   // .lib file is given to the compiler (files.js, libSessionsForCompile).
   // Make every current `.lib` file visible to the compiler. They
-  // land in a dedicated dir and we pass LIB_INCLUDE_ARG below so
+  // land in a dedicated dir and we pass COMPILE_ARGS below so
   // Faust looks there first ; stock libs are never touched.
   injectLibsIntoFs(fs, libSessionsForCompile());
 
@@ -227,7 +227,7 @@ async function compileSubmission(args) {
   // of leaking it as a JS exception.
   let svgOk = false;
   try {
-    svgOk = compiler.generateAuxFiles(name, code, `-lang wasm -o binary -svg ${LIB_INCLUDE_ARG}`);
+    svgOk = compiler.generateAuxFiles(name, code, `-lang wasm -o binary -svg ${COMPILE_ARGS}`);
   } catch (err) {
     errors = compiler.getErrorMessage() || (err && err.message) || 'compilation threw';
   }
