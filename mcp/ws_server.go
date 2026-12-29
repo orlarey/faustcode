@@ -24,6 +24,7 @@ type WSConfig struct {
 	MCPVersion        string        // sent in WsHello.mcpVersion
 	ContractVersion   string        // sent in WsHello.contractVersion
 	RequiredToken     string        // if non-empty, the webapp must send the same string in WsReady.token (SC-4)
+	AllowedOrigins    []string      // web origins accepted besides the public webapp and this machine (SC-5)
 }
 
 // WSServer wraps the http.Server + the gorilla upgrader.
@@ -74,15 +75,15 @@ func (s *WSServer) Start(ctx context.Context) error {
 	return nil
 }
 
-var upgrader = websocket.Upgrader{
-	// Bridge listens only on loopback (SC-1), so origin checks are
-	// unnecessary — and they would break ?mcp=ws://localhost activation
-	// from a remote-served webapp. The threat model assumes the local
-	// process owner is trusted.
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
-
 func (s *WSServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+		if originAllowed(r, s.cfg.AllowedOrigins) {
+			return true
+		}
+		s.log.Warn("ws refused: this web page may not drive faustcode (see --allow-origin)",
+			"origin", r.Header.Values("Origin"))
+		return false
+	}}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.log.Warn("ws upgrade failed", "err", err)

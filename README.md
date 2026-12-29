@@ -227,6 +227,13 @@ The webapp recognises these query strings :
 - `?token=<shared-secret>` — sent in the `WsReady.token` field of the
   handshake (SC-4). The bridge must have been launched with the same
   `--token` flag, otherwise the connection is rejected.
+
+### Which pages may connect
+
+The bridge only answers the public webapp, and pages served by your own
+machine (`localhost`, `127.0.0.1`). Any other web page is refused with
+an error 403. If you host the webapp elsewhere, start the bridge with
+its origin : `--allow-origin https://faust.example.org` (repeatable).
 - `?code=…&name=…&view=…&poly=…` — open a shared DSP (cf.
   `spec_share_url.md`).
 - `?open=faustmodular:<scene>/<file>` — opens a resource of a scene of
@@ -397,6 +404,9 @@ its version of libfaust, and faustmodular warns if it differs from its own. (Kno
 - **MCP pill stays grey ("idle") with the webapp open** — the auto-
   connect only fires when `?mcp=…` is in the URL or a saved WS URL
   exists in OPFS. Click **MCP** → **Connect** once.
+- **MCP pill stays red on a self-hosted webapp** — the bridge refuses
+  the pages it does not know, and says so in its log. Add their origin
+  with `--allow-origin` (see *Which pages may connect*).
 - **Audio is locked** — visit the **run** view once and click anywhere
   in it. WebAudio refuses to start without a user gesture per tab.
 

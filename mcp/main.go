@@ -28,6 +28,8 @@ func main() {
 		token          = flag.String("token", "", "optional shared token the webapp must echo in its ready frame (SC-4)")
 		debug          = flag.Bool("debug", false, "enable debug-level logging on stderr")
 	)
+	var allowedOrigins originList
+	flag.Var(&allowedOrigins, "allow-origin", "web origin of a self-hosted webapp allowed to connect, e.g. https://faust.example.org (repeatable, SC-5)")
 	flag.Parse()
 
 	// MCP uses stdio for its protocol → all logs MUST go to stderr.
@@ -78,6 +80,7 @@ func main() {
 		MCPVersion:      MCPVersion,
 		ContractVersion: contract.ContractVersion,
 		RequiredToken:   *token,
+		AllowedOrigins:  allowedOrigins,
 	}, bridge, log)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

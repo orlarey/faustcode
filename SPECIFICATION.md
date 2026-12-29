@@ -454,6 +454,7 @@ SC-1 : faustcode-mcp écoute uniquement sur `127.0.0.1` (loopback), jamais sur `
 SC-2 : Le port WS est configurable, défaut `7777` (cohérent avec l'exemple ?mcp=ws://localhost:7777).
 SC-3 : Pas d'authentification du flux stdio MCP (sécurité héritée du client MCP, ex. Claude Desktop).
 SC-4 : Vérification optionnelle d'un token partagé sur le handshake WS (champ `token` dans le message `ready`) si l'utilisateur veut se prémunir contre un autre process local malveillant qui tenterait de se connecter à la place de la webapp. Désactivé par défaut.
+SC-5 : Le serveur WS n'accepte que les pages de confiance, d'après l'en-tête `Origin` : la webapp publique (`https://orlarey.github.io`), une page servie par la machine elle-même (`localhost`, `127.0.0.1`, `[::1]`), et les origines ajoutées avec `--allow-origin`. Toute autre page reçoit une erreur 403, sans déranger l'onglet connecté. Une requête sans `Origin` vient d'un programme local et relève de SC-4.
 ```
 
 ---
