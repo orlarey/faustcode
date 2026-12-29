@@ -441,7 +441,7 @@ async function handleVersion() {
 }
 
 function handleAppVersion() {
-  return ok({ version: '0.33.1' });
+  return ok({ version: '0.33.2' });
 }
 
 function handleFaustHelp() {
