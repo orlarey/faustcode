@@ -104,8 +104,8 @@ function attachGutterLineSelection(view) {
  * Build a Faust-aware CodeMirror 6 editor.
  *
  * @param {object} opts
- * @param {string} [opts.doc] - Initial code. Defaults to the live
- *   mirror bus pristine if available, else an empty string.
+ * @param {string} [opts.doc] - Initial code. Defaults to the text of the
+ *   live mirror bus (draft or stored code) if available, else an empty string.
  * @param {HTMLElement} opts.parent - DOM element to mount the editor in.
  * @param {(code: string) => Promise<void>} [opts.onSubmit] - Called on
  *   Cmd/Ctrl+S or via the returned `submit()` method.
@@ -120,7 +120,7 @@ export function createFaustEditor({ doc, parent, onSubmit, onDirty }) {
   const initialDoc =
     typeof doc === 'string'
       ? doc
-      : (bus ? bus.getPristine() : '') || '';
+      : (bus ? bus.currentBuffer() : '') || '';
 
   let pristineCode = bus ? bus.getPristine() : initialDoc;
   let dirty = false;

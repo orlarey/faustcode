@@ -101,8 +101,9 @@ function build() {
 
   applyGeom(loadGeom() || DEFAULT_GEOM);
 
+  // No doc : the editor starts from the text of the mirror bus. Created
+  // empty, it would differ from it, count as edited, and refuse the code.
   editor = createFaustEditor({
-    doc: '',
     parent: host,
     onSubmit: async (code) => {
       if (typeof onSubmitCb !== 'function') return;
