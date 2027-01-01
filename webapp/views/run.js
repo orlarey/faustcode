@@ -42,6 +42,7 @@ import { injectLibsIntoFs, COMPILE_ARGS } from '../lib-inject.js';
 import { libSessionsForCompile } from '../files.js';
 import { getSession } from '../sessions.js';
 import { RunRecorder } from '../recorder.js';
+import { drawableUI } from '../drawable-ui.js';
 
 // Audio graph runtime (single active DSP instance for the Run view).
 let audioContext = null;
@@ -1223,7 +1224,7 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
 
     compiledGenerator = generator;
     compiledGeneratorMode = modeKey;
-    compiledUI = generator.getUI();
+    compiledUI = drawableUI(generator.getUI());
     compiledRunCache.set(cacheKey, {
       code,
       generator,

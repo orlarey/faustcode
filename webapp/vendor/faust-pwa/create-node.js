@@ -181,8 +181,15 @@ async function createFaustUI(divFaustUI, faustNode) {
     $container.style.width = "100%";
     $container.style.height = "100%";
     divFaustUI.appendChild($container);
+    // The displays do not know graph(label, N, min, max): it is left out, with the groups it leaves empty.
+    const keep = (items) => items.flatMap((item) => {
+        if (item.type === "graph") return [];
+        if (!item.items) return [item];
+        const items = keep(item.items);
+        return items.length || !item.items.length ? [{ ...item, items }] : [];
+    });
     const faustUI = new FaustUI({
-        ui: faustNode.getUI(),
+        ui: faustNode.getUI().map((root) => ({ ...root, items: keep(root.items) })),
         root: $container,
         listenWindowMessage: false,
         listenWindowResize: true,

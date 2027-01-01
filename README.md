@@ -367,12 +367,12 @@ in `webapp/vendor/codemirror/`.
 ### Faust compiler and libraries
 
 faustcode and faustmodular embed the **same** libfaust and Faust libraries (`stdfaust.lib`...): a module
-edited here must compile and sound the same there. Both use `@orlarey/faustwasm` 0.25.1-exp.4
+edited here must compile and sound the same there. Both use `@orlarey/faustwasm` 0.25.1-exp.7
 (libfaust 2.97.0, an experimental build with `ondemand`, `upsampling`, `downsampling`, `interleaved`, `oneof`, `spectral` and `convolve`),
 copied here from the npm package:
 
 ```sh
-npm pack @orlarey/faustwasm@0.25.1-exp.4 && tar xzf orlarey-faustwasm-0.25.1-exp.4.tgz
+npm pack @orlarey/faustwasm@0.25.1-exp.7 && tar xzf orlarey-faustwasm-0.25.1-exp.7.tgz
 cp package/dist/esm/index.js webapp/faustwasm/index.js
 cp package/dist/esm/index.js webapp/vendor/faustwasm/index.js
 cp package/libfaust-wasm/libfaust-wasm.{js,data,wasm} webapp/libfaust-wasm/

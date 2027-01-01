@@ -8,6 +8,8 @@ one fix in `faust-pwa.js` : the service worker was registered on the `load`
 event of the window, which has passed when `index.js` imports `faust-pwa.js`
 (a dynamic import) ; it is now registered at once when the page is loaded,
 so the PWA works offline (the PWAs of `faust2wasm -pwa` 0.20.1 have the bug).
+In `create-node.js`, the items `graph`, which `faust-ui/` does not draw, are
+left out of the interface.
 `webapp/pwa-export.js` fills them as `copyWebPWAAssets` does
 (`FAUST_DSP_NAME`, `VERSION_DATE`, `FAUST_DSP_VOICES`, `FAUST_DSP_HAS_EFFECT`)
 and adds `faustwasm/index.js` (the one of the page) and the compiled DSP.
