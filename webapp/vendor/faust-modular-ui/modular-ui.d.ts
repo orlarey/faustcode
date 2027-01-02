@@ -1,3 +1,4 @@
+import { GraphSource } from "./graph-plot.js";
 import { PlacementConstants } from "./placement.js";
 import { UIItem } from "./ui-tree.js";
 export interface ModularUIOptions {
@@ -6,6 +7,7 @@ export interface ModularUIOptions {
     title?: string | false;
     constants?: Partial<PlacementConstants>;
     margin?: number;
+    graphs?: GraphSource | null;
     listenWindowMessage?: boolean;
     listenWindowResize?: boolean;
 }
@@ -24,6 +26,8 @@ export declare class ModularUI {
     private fItems;
     private fControls;
     private fTabs;
+    private fValues;
+    private readonly fGraphs;
     private fPlacement;
     private fSize;
     private fHost;
@@ -32,6 +36,8 @@ export declare class ModularUI {
     get ui(): UIItem[];
     set ui(ui: UIItem[]);
     paramChangeByDSP(path: string, value: number): void;
+    private keep;
+    private setting;
     resize(): void;
     get minWidth(): number;
     get minHeight(): number;

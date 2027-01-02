@@ -138,7 +138,7 @@ don't have to fight Chrome's ES module cache while iterating.
   `faust2wasm -pwa` of faustwasm makes, in the page : the saved version,
   compiled as the run view compiles it (mono, or poly at the voices of the
   panel, with the `effect` of the code), and the templates of faustwasm
-  0.20.1 (`webapp/vendor/faust-pwa/`). Serve the folder by HTTP
+  0.25.1-exp.8 with the panel of the run view (`webapp/vendor/faust-pwa/`). Serve the folder by HTTP
   (`python3 -m http.server`) ; in HTTPS it installs and runs offline.
   Export ▸ Download ▸ `<name>-svg.zip` : every diagram.
 - **Apps** (0.21.0) : Export ▸ Install installs the program at

@@ -6,7 +6,7 @@
     - the first one: its label is the name of the program, written at the top of the panel;
     - a group named as the program (case, spaces, hyphens and underscores ignored);
     - a group without label, or with the one Faust makes for it ("0x00");
-    - a group whose controls are all hidden ([hidden:1]).
+    - a group whose controls are all hidden ([hidden:1]), or cannot be shown.
 
     [tooltip:...] gives the tooltip of a control or of a group.
 */
@@ -23,18 +23,19 @@ export function isHidden(item) {
     return v !== undefined && v != "0" && v != "false";
 }
 const GENERATED_GROUP = /^0x[0-9a-f]+$/i;
-function visible(node) {
+export function visible(node) {
     return node.kind == "widget" ? !node.hidden : node.children.some(visible);
 }
 // A name without what differs between a file and a label: StereoWidth, "Stereo Width".
 function bareName(name) {
     return name.toLowerCase().replace(/[\s_-]+/g, "");
 }
-export function uiTree(ui, programName) {
+// shows: false for an item that the interface cannot show.
+export function uiTree(ui, programName, shows = () => true) {
     const name = bareName(programName);
     const build = (item, depth, level) => {
         if (!item.items) {
-            return { kind: "widget", item, hidden: isHidden(item), tooltip: metaValue(item, "tooltip") ?? null };
+            return { kind: "widget", item, hidden: isHidden(item) || !shows(item), tooltip: metaValue(item, "tooltip") ?? null };
         }
         const label = item.label.trim();
         const named = depth > 0 && label != "" && !GENERATED_GROUP.test(label) && bareName(label) != name;
@@ -52,4 +53,20 @@ export function uiTree(ui, programName) {
 // The widgets of a layout, in order.
 export function treeWidgets(nodes) {
     return nodes.flatMap((n) => n.kind == "widget" ? [n] : treeWidgets(n.children));
+}
+// The setting named by [span:...] or [level:...] of a graph: that with this label, the nearest one in the groups.
+export function nearestSetting(settings, label, near) {
+    const groups = near.split("/");
+    const common = ({ address = "" }) => {
+        const other = address.split("/");
+        let i = 0;
+        while (i < other.length - 1 && i < groups.length - 1 && other[i] == groups[i])
+            i++;
+        return i;
+    };
+    let found;
+    for (const s of settings)
+        if (s.label.trim() == label.trim() && (!found || common(s) > common(found)))
+            found = s;
+    return found;
 }

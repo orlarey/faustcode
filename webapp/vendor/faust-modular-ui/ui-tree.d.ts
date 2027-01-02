@@ -8,6 +8,7 @@ export interface UIItem {
     min?: number;
     max?: number;
     step?: number;
+    size?: number;
 }
 export interface LayoutGroup {
     kind: "group";
@@ -29,5 +30,7 @@ export declare function metaValue(item: {
     meta?: Array<Record<string, string>>;
 }, key: string): string | undefined;
 export declare function isHidden(item: UIItem): boolean;
-export declare function uiTree(ui: UIItem[], programName: string): LayoutNode[];
+export declare function visible(node: LayoutNode): boolean;
+export declare function uiTree(ui: UIItem[], programName: string, shows?: (item: UIItem) => boolean): LayoutNode[];
 export declare function treeWidgets(nodes: LayoutNode[]): LayoutWidget[];
+export declare function nearestSetting<T extends UIItem>(settings: T[], label: string, near: string): T | undefined;

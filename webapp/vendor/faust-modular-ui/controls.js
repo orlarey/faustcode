@@ -7,6 +7,7 @@
     keyboard and the screen readers work with them.
 */
 import { choicesOf, hasStyle } from "./choices.js";
+import { GraphPlot, isGraph } from "./graph-plot.js";
 import { AMBER, css, levelColor, Meter } from "./meter.js";
 import { decimals, positionOf, sliderRange, sliderSteps, typedValue, valueAt } from "./slider-scale.js";
 import { metaValue } from "./ui-tree.js";
@@ -532,9 +533,92 @@ class Readout extends Output {
     restore() { this.body.textContent = this.body.dataset.shown ?? ""; delete this.body.dataset.shown; }
     draw(value) { this.body.textContent = Number.isFinite(value) ? this.write(value) : "–"; }
 }
-// The control of an item, null for what has no interface (soundfile).
-export function makeControl(item, change) {
+const GRAPH = { width: 320, height: 140 };
+// An oscilloscope or a spectrum (graph-plot.ts), on a display. It is drawn at each image of the page while it is seen: in
+// a page of tabs not shown, out of the window or in a hidden page, it reads nothing.
+class Graph extends Control {
+    fHost;
+    fCanvas = make("canvas");
+    fPlot;
+    fSeen;
+    fEvents = new AbortController();
+    fFrame = 0;
+    fVisible = false;
+    constructor(item, fHost) {
+        super(item, "graph");
+        this.fHost = fHost;
+        const address = item.address;
+        this.fPlot = new GraphPlot(item, fHost.source, (label) => fHost.setting(label, address));
+        this.body = make("div", "body");
+        this.fCanvas.setAttribute("role", "img");
+        this.fCanvas.setAttribute("aria-label", item.label);
+        this.body.append(this.fCanvas);
+        if (this.fPlot.spectrum)
+            this.body.append(this.axis(address));
+        this.element.append(this.body);
+        this.fSeen = new IntersectionObserver((entries) => {
+            this.fVisible = entries[entries.length - 1].isIntersecting;
+            this.run();
+        });
+        this.fSeen.observe(this.fCanvas);
+        document.addEventListener("visibilitychange", () => this.run(), { signal: this.fEvents.signal });
+    }
+    // The word that changes the axis of the frequencies.
+    axis(address) {
+        const { linear } = this.fHost, button = make("button", "axis");
+        const write = () => { button.textContent = linear.has(address) ? "lin" : "log"; };
+        button.type = "button";
+        button.title = "Axis of the frequencies";
+        button.addEventListener("click", () => {
+            if (!linear.delete(address))
+                linear.add(address);
+            write();
+        });
+        write();
+        return button;
+    }
+    show() { }
+    bodySize() { return GRAPH; }
+    measure(k) {
+        return { ...super.measure(k), valuePlace: "nameLine", extensible: "width" };
+    }
+    run() {
+        cancelAnimationFrame(this.fFrame);
+        if (this.fVisible && !document.hidden)
+            this.fFrame = requestAnimationFrame(() => this.draw());
+        else
+            this.fPlot.stop();
+    }
+    draw() {
+        const canvas = this.fCanvas, width = canvas.clientWidth, height = canvas.clientHeight;
+        if (width > 0 && height > 0) {
+            // at the pixels of the screen: those of the device, and the scale that the host gives to the panel
+            const scale = (canvas.getBoundingClientRect().width / width) * (window.devicePixelRatio || 1);
+            const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+            if (canvas.width != w || canvas.height != h) {
+                canvas.width = w;
+                canvas.height = h;
+            }
+            const g = canvas.getContext("2d"), style = getComputedStyle(canvas);
+            g.setTransform(w / width, 0, 0, h / height, 0, 0);
+            g.clearRect(0, 0, width, height);
+            const colors = { line: style.getPropertyValue("--light").trim(), text: "rgba(255, 255, 255, 0.5)", font: `10px ${style.fontFamily}` };
+            this.fPlot.draw(g, width, height, colors, !this.fHost.linear.has(this.item.address));
+            canvas.dataset.peak = this.fPlot.peakText;
+        }
+        this.fFrame = requestAnimationFrame(() => this.draw());
+    }
+    dispose() {
+        cancelAnimationFrame(this.fFrame);
+        this.fSeen.disconnect();
+        this.fEvents.abort();
+        this.fPlot.stop();
+    }
+}
+// The control of an item, null for what has no interface (soundfile, a graph without its values).
+export function makeControl(item, change, graphs = null) {
     switch (item.type) {
+        case "graph": return graphs && isGraph(item) ? new Graph(item, graphs) : null;
         case "button": return new Button(item, change);
         case "checkbox": return new Checkbox(item, change);
         case "hslider":

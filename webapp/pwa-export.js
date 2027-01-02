@@ -8,13 +8,17 @@
 //
 // The DSP is compiled as the run view compiles it (`-ftz 2`, the .lib files
 // of faustcode through -I, mono or poly at the voices of the view) ; the
-// templates are those of faustwasm 0.20.1 (vendor/faust-pwa/), filled as
-// copyWebPWAAssets fills them ; faustwasm/index.js is the one of the page
+// templates are those of faustwasm 0.25.1-exp.8 (vendor/faust-pwa/), with the panel
+// of the run view (vendor/faust-modular-ui/) in the place of faust-ui, filled
+// as copyWebPWAAssets fills them ; faustwasm/index.js is the one of the page
 // (identical to the one of the package).
 
 import { makeZip } from './zip.js';
 
-/** The templates : the path in the PWA → the file in vendor/faust-pwa/. */
+/** The modules of the panel, the one of the run view : vendor/faust-modular-ui/. */
+const PANEL = ['index.js', 'choices.js', 'controls.js', 'graph-draw.js', 'graph-plot.js', 'meter.js', 'modular-ui.js', 'placement.js', 'slider-scale.js', 'styles.js', 'ui-tree.js'];
+
+/** The templates : the path in the PWA → the file, from vendor/faust-pwa/. */
 export const PWA_TEMPLATES = {
   'index.html': 'index-pwa.html',
   'index.js': 'index-pwa.js',
@@ -23,8 +27,7 @@ export const PWA_TEMPLATES = {
   'service-worker.js': 'service-worker.js',
   'manifest.json': 'manifest.json',
   'icon.png': 'icon.png',
-  'faust-ui/index.js': 'faust-ui/index.js',
-  'faust-ui/index.css': 'faust-ui/index.css',
+  ...Object.fromEntries(PANEL.map((file) => [`faust-modular-ui/${file}`, `../faust-modular-ui/${file}`])),
 };
 
 /** The templates filled (cpSyncModify of copyWebPWAAssets) ; the others are copied. */
@@ -48,7 +51,7 @@ export function versionDate(date = new Date()) {
  * of the run view (faust2wasm -poly puts 16).
  */
 export function fillTemplate(text, { name, version, voices = 0, hasEffect = false }) {
-  const pairs = [['FAUST_DSP_NAME', name], ['VERSION_DATE', version]];
+  const pairs = [['FAUST_DSP_NAME', name], ['VERSION_DATE', version], ['FAUST_DSP_PWA = false', 'FAUST_DSP_PWA = true']];
   if (voices > 0) pairs.push(['FAUST_DSP_VOICES = 0', `FAUST_DSP_VOICES = ${voices}`]);
   if (voices > 0 && hasEffect) pairs.push(['FAUST_DSP_HAS_EFFECT = false', 'FAUST_DSP_HAS_EFFECT = true']);
   return pairs.reduce((t, [find, replace]) => t.split(find).join(replace), String(text));
@@ -81,12 +84,12 @@ in the browser. It then runs offline.
  * @param {{ name: string, voices?: number, version: string, templates: Record<string, string|Uint8Array>,
  *           faustwasm: string, dsp: { module: Uint8Array, json: string, effectModule?: Uint8Array|null,
  *           effectJson?: string|null, mixerModule?: Uint8Array|null }, readme?: string }} options
- *   templates : by their name in vendor/faust-pwa/
+ *   templates : by their path from vendor/faust-pwa/
  */
 export function pwaEntries({ name, voices = 0, version, templates, faustwasm, dsp, readme = '', fingerprint = '' }) {
   const root = `${name}-pwa`;
   const hasEffect = voices > 0 && !!(dsp.effectModule && dsp.effectJson);
-  const entries = [{ path: `${root}/` }, { path: `${root}/faust-ui/` }, { path: `${root}/faustwasm/` }];
+  const entries = [{ path: `${root}/` }, { path: `${root}/faust-modular-ui/` }, { path: `${root}/faustwasm/` }];
   for (const [path, source] of Object.entries(PWA_TEMPLATES)) {
     const data = templates[source];
     if (data === undefined) throw new Error(`pwa : the template ${source} is missing`);

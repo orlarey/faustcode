@@ -41,6 +41,7 @@ test('the templates of vendor/faust-pwa have what fillTemplate replaces', () => 
   assert.match(t['index-pwa.js'], /const FAUST_DSP_VOICES = 0;/);
   assert.match(t['service-worker.js'], /const FAUST_DSP_VOICES = 0;/);
   assert.match(t['service-worker.js'], /const FAUST_DSP_HAS_EFFECT = false;/);
+  assert.match(t['service-worker.js'], /const FAUST_DSP_PWA = false;/);
   assert.match(t['create-node.js'], /const FAUST_DSP_HAS_EFFECT = false;/);
   assert.match(t['service-worker.js'], /"FAUST_DSP_NAME_VERSION_DATE"/);
   assert.match(t['manifest.json'], /FAUST_DSP_NAME/);
@@ -49,6 +50,21 @@ test('the templates of vendor/faust-pwa have what fillTemplate replaces', () => 
   // the faustwasm of the page is the one the templates were made with
   const pkgFaustwasm = readFileSync(here('./faustwasm/index.js'), 'utf8');
   assert.match(pkgFaustwasm, /var FaustPolyDspGenerator/);
+});
+
+/** The modules of the panel, in the PWA. */
+const PANEL = Object.keys(PWA_TEMPLATES).filter((path) => path.startsWith('faust-modular-ui/')).sort();
+
+test('the PWA has every module of the panel, and its service worker keeps them', () => {
+  const t = templates();
+  const imported = new Set(['index.js']);
+  for (const file of imported) {
+    for (const [, name] of t[`../faust-modular-ui/${file}`].matchAll(/^(?:import|export)\b[^;]*? from "\.\/([^"]+)"/gm)) imported.add(name);
+  }
+  assert.ok(imported.has('graph-plot.js'));
+  assert.deepEqual([...imported].map((f) => `faust-modular-ui/${f}`).sort(), PANEL);
+  const kept = [...t['service-worker.js'].matchAll(/"\.\/(faust-modular-ui\/[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(kept.sort(), PANEL);
 });
 
 let _faust = null;
@@ -71,7 +87,7 @@ test('a mono PWA : the files of faust2wasm -pwa, filled', async () => {
   const files = byPath(pwaEntries({ name: 'Osc', version: '20261115-1400', templates: templates(), faustwasm: '/* faustwasm */', dsp, readme: pwaReadme({ name: 'Osc' }) }));
   assert.deepEqual(Object.keys(files).sort(), [
     'Osc-pwa/', 'Osc-pwa/README.txt', 'Osc-pwa/create-node.js', 'Osc-pwa/dsp-meta.json', 'Osc-pwa/dsp-module.wasm',
-    'Osc-pwa/faust-pwa.js', 'Osc-pwa/faust-ui/', 'Osc-pwa/faust-ui/index.css', 'Osc-pwa/faust-ui/index.js',
+    'Osc-pwa/faust-modular-ui/', ...PANEL.map((f) => `Osc-pwa/${f}`), 'Osc-pwa/faust-pwa.js',
     'Osc-pwa/faustwasm/', 'Osc-pwa/faustwasm/index.js', 'Osc-pwa/icon.png', 'Osc-pwa/index.html', 'Osc-pwa/index.js',
     'Osc-pwa/manifest.json', 'Osc-pwa/service-worker.js',
   ]);
@@ -82,6 +98,8 @@ test('a mono PWA : the files of faust2wasm -pwa, filled', async () => {
   assert.equal(JSON.parse(files['Osc-pwa/manifest.json']).short_name, 'Osc');
   assert.match(files['Osc-pwa/index.js'], /dspName: "Osc", voices: FAUST_DSP_VOICES/);
   assert.match(files['Osc-pwa/index.js'], /const FAUST_DSP_VOICES = 0;/);
+  // the page imports faust-pwa.js : the service worker keeps it
+  assert.match(files['Osc-pwa/service-worker.js'], /const FAUST_DSP_PWA = true;/);
   assert.match(files['Osc-pwa/service-worker.js'], /const CACHE_NAME = "Osc_20261115-1400";/);
   for (const [path, data] of Object.entries(files)) {
     if (typeof data === 'string') assert.doesNotMatch(data, /FAUST_DSP_NAME|VERSION_DATE/, path);
@@ -112,7 +130,7 @@ test('a code that does not compile : the error of Faust', async () => {
 
 test('contentType : what apps/sw.js serves', () => {
   assert.equal(contentType('dsp-module.wasm'), 'application/wasm');
-  assert.equal(contentType('faust-ui/index.js'), 'text/javascript; charset=utf-8');
+  assert.equal(contentType('faust-modular-ui/index.js'), 'text/javascript; charset=utf-8');
   assert.equal(contentType('index.html'), 'text/html; charset=utf-8');
   assert.equal(contentType('manifest.json'), 'application/json; charset=utf-8');
   assert.equal(contentType('icon.png'), 'image/png');
@@ -124,7 +142,7 @@ test('appFiles : the PWA served by apps/sw.js — no service worker of its own, 
   const dsp = await compilePwaDsp(f, { code: 'process = os.osc(440) * 0.1; import("stdfaust.lib");', name: 'Osc', voices: 0, args: '-ftz 2' });
   const files = appFiles({ name: 'Osc', version: 'v', templates: templates(), faustwasm: '/* faustwasm */', dsp, readme: 'x' });
   const paths = files.map((x) => x.path).sort();
-  assert.deepEqual(paths, ['create-node.js', 'dsp-meta.json', 'dsp-module.wasm', 'faust-pwa.js', 'faust-ui/index.css', 'faust-ui/index.js', 'faustwasm/index.js', 'icon.png', 'index.html', 'index.js', 'manifest.json']);
+  assert.deepEqual(paths, ['create-node.js', 'dsp-meta.json', 'dsp-module.wasm', ...PANEL, 'faust-pwa.js', 'faustwasm/index.js', 'icon.png', 'index.html', 'index.js', 'manifest.json']);
   const by = Object.fromEntries(files.map((x) => [x.path, x]));
   assert.equal(by['dsp-module.wasm'].type, 'application/wasm');
   const manifest = JSON.parse(by['manifest.json'].data);

@@ -1,5 +1,10 @@
 export { ModularUI, ModularUI as FaustUI } from "./modular-ui.js";
 export type { ModularUIOptions } from "./modular-ui.js";
+export { nearestSetting } from "./ui-tree.js";
 export type { UIItem } from "./ui-tree.js";
+export { columnLevels, FFT_SIZE, FLOOR_DB, freqOfX, missingElements, noteOf, peakText, shownValues, SpectrumAnalysis, spectrumElements, strongestPeak, waveElements, xOfFreq, yOfValue } from "./graph-draw.js";
+export type { GraphElement, LineRole, Peak, Spectrum, TextAlign, TextWidth, Wave } from "./graph-draw.js";
+export { GraphPlot, isGraph, isSpectrum, paint } from "./graph-plot.js";
+export type { GraphColors, GraphHandler, GraphItem, GraphReading, GraphSource } from "./graph-plot.js";
 export { CONSTANTS, placement } from "./placement.js";
 export type { ControlMeasure, Placement, PlacementConstants, PlacementElement } from "./placement.js";

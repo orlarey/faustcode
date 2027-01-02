@@ -1,10 +1,10 @@
-// drawable-ui.js — the description of the interface of a program, without what
-// faustcode does not draw.
+// drawable-ui.js — the description of the interface of a program, without its
+// graphs.
 //
-// graph("label", N, min, max) shows N consecutive values of a signal. The
-// displays of faustcode do not know this type of item, and stop on it: it is
-// left out, with the groups it leaves empty. The sound and the other items are
-// those of the program.
+// graph("label", N, min, max) shows N consecutive values of a signal. The panel
+// draws it; the Orbit, which shows the settings, and the MCP tools, which give
+// the parameters, do not know this type of item: it is left out for them, with
+// the groups it leaves empty.
 
 /**
  * @param {Array} ui  the groups given by getUI()

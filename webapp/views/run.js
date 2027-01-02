@@ -43,6 +43,7 @@ import { libSessionsForCompile } from '../files.js';
 import { getSession } from '../sessions.js';
 import { RunRecorder } from '../recorder.js';
 import { drawableUI } from '../drawable-ui.js';
+import { GraphSources } from '../graph-source.js';
 
 // Audio graph runtime (single active DSP instance for the Run view).
 let audioContext = null;
@@ -87,7 +88,9 @@ let scopeState = null;
 let currentSha = null;
 let compiledGenerator = null;
 let compiledGeneratorMode = 'mono';
-let compiledUI = null;
+let compiledUI = null; // the settings and the bargraphs: the Orbit, the parameters, the MCP tools
+let compiledPanelUI = null; // the graphs too: the panel
+const graphSources = new GraphSources();
 let faustUIInstance = null;
 let retiredUIInstance = null; // still on screen until the new one takes its place
 let currentUiRoot = null;
@@ -721,6 +724,7 @@ export async function render(container, { sha, runState, onRunStateChange }) {
             ? await compiledGenerator.createNode(audioContext, polyVoices)
             : await compiledGenerator.createNode(audioContext);
         attachOutputParamHandler();
+        graphSources.connect(dspNode, audioContext.sampleRate);
         startDspSensors();
         outputNode = setupScope(audioContext, dspNode, scopeState);
       }
@@ -1187,6 +1191,7 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
     compiledGenerator = cached.generator;
     compiledGeneratorMode = modeKey;
     compiledUI = cached.ui;
+    compiledPanelUI = cached.panelUi;
   } else {
     logRunPerf('compile:cache:miss', compileStartedAt, `sha=${sha} mode=${modeKey}`);
     const importStartedAt = performance.now();
@@ -1224,11 +1229,13 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
 
     compiledGenerator = generator;
     compiledGeneratorMode = modeKey;
-    compiledUI = drawableUI(generator.getUI());
+    compiledPanelUI = generator.getUI();
+    compiledUI = drawableUI(compiledPanelUI);
     compiledRunCache.set(cacheKey, {
       code,
       generator,
       ui: compiledUI,
+      panelUi: compiledPanelUI,
       usedAt: Date.now()
     });
     pruneCompiledRunCache();
@@ -1266,7 +1273,7 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
   controlsSplit = prepared.split;
   controlsClassicPane = prepared.classicPane;
   controlsOrbitPane = prepared.orbitPane;
-  renderControls(controlsContent, compiledUI);
+  renderControls(controlsContent, compiledUI, compiledPanelUI);
   requestAnimationFrame(() => {
     if (controlsContent) {
       controlsContent.classList.remove('run-controls-content-pending');
@@ -1285,9 +1292,9 @@ async function compileAndRenderUI(container, sha, voices = 0, options = {}) {
  * Purpose: Implement `renderControls` in the Run view.
  * How: Updates Run view audio, MIDI, UI, and sync state for this step.
  */
-function renderControls(container, ui) {
+function renderControls(container, ui, panelUi) {
   if (Array.isArray(ui) && ui.length > 0) {
-    renderFaustUi(controlsClassicPane || container, ui);
+    renderFaustUi(controlsClassicPane || container, panelUi);
     renderOrbitUi(controlsOrbitPane || container, ui);
     return;
   }
@@ -1653,7 +1660,7 @@ async function renderFaustUi(container, ui) {
     currentUiRoot = uiRoot;
 
     retiredUIInstance = faustUIInstance;
-    faustUIInstance = new ModularUI({ root: uiRoot, ui });
+    faustUIInstance = new ModularUI({ root: uiRoot, ui, graphs: graphSources.panel() });
 
     faustUIInstance.paramChangeByUI = (path, value) => {
       if (suppressUiParamChangeDepth > 0) return;
@@ -2986,7 +2993,9 @@ function applyUiZoom() {
   const naturalWidth = Math.max(currentUiRoot.scrollWidth, currentUiRoot.offsetWidth, 1);
   const naturalHeight = Math.max(currentUiRoot.scrollHeight, currentUiRoot.offsetHeight, 1);
   const availableWidth = Math.max(zoomHost.clientWidth - 20, 1);
-  const availableHeight = Math.max(zoomHost.clientHeight - 20, 1);
+  // the pane holds its title bar too, above the panel
+  const titleHeight = uiZoomWrap.getBoundingClientRect().top - zoomHost.getBoundingClientRect().top;
+  const availableHeight = Math.max(zoomHost.clientHeight - titleHeight - 20, 1);
   // Touch screens : fit the width (up to 2×, finger-sized sliders) and
   // never shrink below natural size for height — the pane scrolls
   // vertically instead. Mouse : fit both, never above natural size.
@@ -3748,6 +3757,7 @@ export function dispose() {
   recordUi = null;
   compiledGenerator = null;
   compiledUI = null;
+  compiledPanelUI = null;
   faustUIInstance?.destroy();
   faustUIInstance = null;
   emitRunStateFn = null;
@@ -3838,6 +3848,7 @@ function cleanupAudio() {
   stopParamPolling();
   disconnectMidiDevice();
   stopAudioOutput();
+  graphSources.connect(null);
   if (dspNode) {
     try {
       if (typeof dspNode.stopSensors === 'function') dspNode.stopSensors();

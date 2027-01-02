@@ -11,6 +11,18 @@
  */
 
 /**
+ * The URL of a file generated next to this module.
+ *
+ * Resolved against this module rather than the page, which is the same for
+ * a page next to it and lets a page elsewhere use it: the remote control in
+ * `remote/` plays the DSP generated at the top.
+ *
+ * @param {string} path - Relative to this module.
+ * @returns {string}
+ */
+const asset = (path) => new URL(path, import.meta.url).href;
+
+/**
  * Compile a standalone `.wasm` asset into a WebAssembly module.
  *
  * `WebAssembly.compileStreaming(fetch(url))` is preferred because it lets the
@@ -66,10 +78,10 @@ const createFaustNode = async (audioContext, dspName = "template", voices = 0, s
 
     // Load DSP metadata from JSON
     /** @type {FaustDspMeta} */
-    const dspMeta = await (await fetch("./dsp-meta.json")).json();
+    const dspMeta = await (await fetch(asset("./dsp-meta.json"))).json();
 
     // Compile the DSP module from WebAssembly binary data
-    const dspModule = await compileWasmModule("./dsp-module.wasm");
+    const dspModule = await compileWasmModule(asset("./dsp-module.wasm"));
 
     // Create an object representing Faust DSP with metadata and module
     /** @type {FaustDspDistribution} */
@@ -82,11 +94,11 @@ const createFaustNode = async (audioContext, dspName = "template", voices = 0, s
     if (voices > 0) {
 
         // Try to load optional mixer and effect modules
-        faustDsp.mixerModule = await compileWasmModule("./mixer-module.wasm");
+        faustDsp.mixerModule = await compileWasmModule(asset("./mixer-module.wasm"));
 
         if (FAUST_DSP_HAS_EFFECT) {
-            faustDsp.effectMeta = await (await fetch("./effect-meta.json")).json();
-            faustDsp.effectModule = await compileWasmModule("./effect-module.wasm");
+            faustDsp.effectMeta = await (await fetch(asset("./effect-meta.json"))).json();
+            faustDsp.effectModule = await compileWasmModule(asset("./effect-module.wasm"));
         }
 
         // Keep both backends behind the same closure so fallback recreates the
@@ -166,74 +178,110 @@ async function connectToAudioInput(audioContext, id, faustNode, oldInputStreamNo
 
 /**
  * Creates a Faust UI for a Faust audio node.
- * 
+ *
+ * The panel is as large as the window allows, up to twice its size; on a screen where it does not hold in height at its
+ * own size, the page scrolls.
+ *
  * @param {FaustAudioWorkletNode} faustNode
- * @returns {Promise<import("./faust-ui/index").FaustUI>} the UI, rendered in a container appended to divFaustUI
+ * @returns {Promise<import("./faust-modular-ui/index").ModularUI>} the UI, rendered in a container appended to divFaustUI
  */
 async function createFaustUI(divFaustUI, faustNode) {
-    const { FaustUI } = await import("./faust-ui/index.js");
+    const { ModularUI } = await import("./faust-modular-ui/index.js");
     const $container = document.createElement("div");
-    $container.style.margin = "0";
-    $container.style.position = "absolute";
-    $container.style.overflow = "auto";
-    $container.style.display = "flex";
-    $container.style.flexDirection = "column";
-    $container.style.width = "100%";
-    $container.style.height = "100%";
+    $container.style.margin = "auto";
+    $container.style.flex = "none";
     divFaustUI.appendChild($container);
-    // The displays do not know graph(label, N, min, max): it is left out, with the groups it leaves empty.
-    const keep = (items) => items.flatMap((item) => {
-        if (item.type === "graph") return [];
-        if (!item.items) return [item];
-        const items = keep(item.items);
-        return items.length || !item.items.length ? [{ ...item, items }] : [];
-    });
-    const faustUI = new FaustUI({
-        ui: faustNode.getUI().map((root) => ({ ...root, items: keep(root.items) })),
+    const faustUI = new ModularUI({
+        ui: faustNode.getUI(),
         root: $container,
-        listenWindowMessage: false,
-        listenWindowResize: true,
+        // the groups around the voices and the effect have names of their own
+        title: JSON.parse(faustNode.getJSON()).name,
+        graphs: {
+            sampleRate: faustNode.context.sampleRate,
+            setGraphHandler: (path, handler, reading) => faustNode.setGraphHandler(path, handler, reading),
+        },
     });
     faustUI.paramChangeByUI = (path, value) => faustNode.setParamValue(path, value);
     faustNode.setOutputParamHandler((path, value) => faustUI.paramChangeByDSP(path, value));
     faustNode.setInputParamHandler((path, value) => faustUI.paramChangeByDSP(path, value));
-    $container.style.minWidth = `${faustUI.minWidth}px`;
-    $container.style.minHeight = `${faustUI.minHeight}px`;
-    faustUI.resize();
+    // The size of the panel is that of its content: it is observed too, the fonts may come later
+    const fit = () => {
+        const { minWidth, minHeight } = faustUI;
+        if (!minWidth || !minHeight) return;
+        const across = divFaustUI.clientWidth / minWidth;
+        const down = divFaustUI.clientHeight / minHeight;
+        $container.style.zoom = String(Math.min(2, across, Math.max(1, down)));
+    };
+    const sizes = new ResizeObserver(fit);
+    sizes.observe(divFaustUI);
+    sizes.observe($container);
+    const destroy = faustUI.destroy.bind(faustUI);
+    faustUI.destroy = () => {
+        sizes.disconnect();
+        destroy();
+    };
+    fit();
     return faustUI;
 };
 
 /**
  * Request permission to use motion and orientation sensors.
+ *
+ * iOS (13 and later) only shows its permission prompt while a user activation
+ * is current, and what counts as current has changed between iOS versions:
+ * after an `await`, the request is granted a prompt on some versions and
+ * rejected with `NotAllowedError` on others. So call this first in a
+ * `touchend`, `click` or `keydown` handler, before anything is awaited, and
+ * await only its result. For the same reason both requests are made here
+ * synchronously, rather than the second after the first has been answered:
+ * iOS asks once for both (Motion & Orientation Access) and answers the second
+ * from the same decision.
+ *
+ * @returns {Promise<"granted" | "denied" | "prompt" | "not-required">} the
+ * outcome: "prompt" when the request failed without an answer (typically no
+ * user activation), so that it can be made again on the next gesture;
+ * "not-required" where the browser has no such permission (Android, desktop).
  */
-async function requestPermissions() {
-
-    // Explicitly request permission on iOS before calling startSensors()
-    if (typeof window.DeviceMotionEvent !== "undefined" && typeof window.DeviceMotionEvent.requestPermission === "function") {
-        try {
-            const permissionState = await window.DeviceMotionEvent.requestPermission();
-            if (permissionState !== "granted") {
-                console.warn("Motion sensor permission denied.");
-            } else {
-                console.log("Motion sensor permission granted.");
+function requestPermissions() {
+    // Chrome (Android too) answers "denied" rather than throwing when there
+    // is no user activation, for instance on the touchend that ends a scroll:
+    // that is no answer either. Where navigator.userActivation is missing
+    // (iOS before 16.4), a request without activation throws.
+    const active = navigator.userActivation ? navigator.userActivation.isActive : true;
+    /**
+     * @param {any} EventClass - DeviceMotionEvent or DeviceOrientationEvent
+     * @param {string} name - For the console
+     * @returns {Promise<string> | null}
+     */
+    const request = (EventClass, name) => {
+        if (typeof EventClass === "undefined" || typeof EventClass.requestPermission !== "function") return null;
+        // The executor runs synchronously: the request is made now, and a
+        // synchronous throw becomes a rejection
+        return new Promise((resolve) => resolve(EventClass.requestPermission())).then(
+            (state) => {
+                if (state === "granted") {
+                    console.log(`${name} sensor permission granted.`);
+                } else if (!active) {
+                    console.warn(`${name} sensor permission not asked: no user activation.`);
+                    return "prompt";
+                } else {
+                    console.warn(`${name} sensor permission denied.`);
+                }
+                return state;
+            },
+            (error) => {
+                console.error(`Error requesting ${name.toLowerCase()} sensor permission:`, error);
+                return "prompt";
             }
-        } catch (error) {
-            console.error("Error requesting motion sensor permission:", error);
-        }
-    }
-
-    if (typeof window.DeviceOrientationEvent !== "undefined" && typeof window.DeviceOrientationEvent.requestPermission === "function") {
-        try {
-            const permissionState = await window.DeviceOrientationEvent.requestPermission();
-            if (permissionState !== "granted") {
-                console.warn("Orientation sensor permission denied.");
-            } else {
-                console.log("Orientation sensor permission granted.");
-            }
-        } catch (error) {
-            console.error("Error requesting orientation sensor permission:", error);
-        }
-    }
+        );
+    };
+    const requests = [
+        request(window.DeviceMotionEvent, "Motion"),
+        request(window.DeviceOrientationEvent, "Orientation"),
+    ].filter((r) => r !== null);
+    if (requests.length === 0) return Promise.resolve("not-required");
+    return Promise.all(requests).then((states) =>
+        states.includes("denied") ? "denied" : states.includes("prompt") ? "prompt" : "granted");
 }
 
 /**
@@ -266,6 +314,9 @@ class Key2Midi {
     }
 
     stop() {
+        // Release the notes still held first: their keyup would come to no
+        // listener, and they would sound on (a page hidden mid-note)
+        for (const key of Object.keys(this.pressed)) this.release(key);
         window.removeEventListener("keydown", this.onKeyDown);
         window.removeEventListener("keyup", this.onKeyUp);
     }
@@ -281,6 +332,8 @@ class Key2Midi {
         const val = this.keyMap[key];
         if (typeof val === "number") {
             const note = val + this.offset;
+            // And its pitch: the octave may change before the key is released
+            this.pressed[key].note = note;
             this.handler([0x90 | channel, note, this.velocity]);
         } else if (val === "PREV") {
             this.offset -= 1;
@@ -296,13 +349,18 @@ class Key2Midi {
     }
 
     onKeyUp(e) {
-        const key = e.key.toLowerCase();
-        const val = this.keyMap[key];
-        if (typeof val === "number" && this.pressed[key]) {
-            const note = val + this.offset;
-            this.handler([0x80 | this.pressed[key].channel, note, this.velocity]);
-        }
+        this.release(e.key.toLowerCase());
+    }
+
+    /**
+     * The note off of a held key, at the pitch and on the channel of its
+     * note on.
+     * @param {string} key
+     */
+    release(key) {
+        const held = this.pressed[key];
         delete this.pressed[key];
+        if (held && held.note !== undefined) this.handler([0x80 | held.channel, held.note, this.velocity]);
     }
 }
 

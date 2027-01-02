@@ -1,3 +1,4 @@
+import { GraphSource } from "./graph-plot.js";
 import { ControlMeasure, ControlPlace, PlacementConstants, Rect } from "./placement.js";
 import { UIItem } from "./ui-tree.js";
 export type Change = (value: number) => void;
@@ -25,4 +26,9 @@ export declare abstract class Control {
     place(place: ControlPlace): Rect;
     dispose(): void;
 }
-export declare function makeControl(item: UIItem, change: Change): Control | null;
+export interface GraphHost {
+    source: GraphSource;
+    setting(label: string, near: string): number | undefined;
+    linear: Set<string>;
+}
+export declare function makeControl(item: UIItem, change: Change, graphs?: GraphHost | null): Control | null;

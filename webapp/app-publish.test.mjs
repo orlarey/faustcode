@@ -23,11 +23,11 @@ test('pagesBase : owner.github.io/repo/, or the root for owner.github.io', () =>
 
 test('appStoreFiles : apps/<name>/, no README, .nojekyll', () => {
   const files = appStoreFiles([
-    { path: 'Osc-pwa/' }, { path: 'Osc-pwa/index.html', data: '<html>' }, { path: 'Osc-pwa/faust-ui/' },
-    { path: 'Osc-pwa/faust-ui/index.js', data: 'js' }, { path: 'Osc-pwa/dsp-module.wasm', data: new Uint8Array([0, 97, 115, 109]) },
+    { path: 'Osc-pwa/' }, { path: 'Osc-pwa/index.html', data: '<html>' }, { path: 'Osc-pwa/faust-modular-ui/' },
+    { path: 'Osc-pwa/faust-modular-ui/index.js', data: 'js' }, { path: 'Osc-pwa/dsp-module.wasm', data: new Uint8Array([0, 97, 115, 109]) },
     { path: 'Osc-pwa/README.txt', data: 'x' },
   ], 'Osc');
-  assert.deepEqual([...files.keys()], ['apps/Osc/index.html', 'apps/Osc/faust-ui/index.js', 'apps/Osc/dsp-module.wasm', '.nojekyll']);
+  assert.deepEqual([...files.keys()], ['apps/Osc/index.html', 'apps/Osc/faust-modular-ui/index.js', 'apps/Osc/dsp-module.wasm', '.nojekyll']);
   assert.ok(files.get('apps/Osc/dsp-module.wasm') instanceof Uint8Array);
   assert.equal(appCommitMessage('Osc', 0), 'Publish the app Osc (faustcode)');
   assert.equal(appCommitMessage('Osc', 8), 'Publish the app Osc (8 voices) (faustcode)');
