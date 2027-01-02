@@ -33,4 +33,4 @@ export declare function isHidden(item: UIItem): boolean;
 export declare function visible(node: LayoutNode): boolean;
 export declare function uiTree(ui: UIItem[], programName: string, shows?: (item: UIItem) => boolean): LayoutNode[];
 export declare function treeWidgets(nodes: LayoutNode[]): LayoutWidget[];
-export declare function nearestSetting<T extends UIItem>(settings: T[], label: string, near: string): T | undefined;
+export declare function nearestSetting<T extends Pick<UIItem, "label" | "address">>(settings: T[], label: string, near: string): T | undefined;
