@@ -2,7 +2,7 @@
 
 The templates of `faust2wasm -pwa` (`assets/standalone/` of
 [@orlarey/faustwasm](https://www.npmjs.com/package/@orlarey/faustwasm)
-0.25.1-exp.8), with another interface.
+0.25.1-exp.9), with another interface.
 
 The interface is the panel of the run view, `vendor/faust-modular-ui/`, in the
 place of `faust-ui` : it draws the graphs. So `create-node.js` makes this panel,

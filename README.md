@@ -138,7 +138,7 @@ don't have to fight Chrome's ES module cache while iterating.
   `faust2wasm -pwa` of faustwasm makes, in the page : the saved version,
   compiled as the run view compiles it (mono, or poly at the voices of the
   panel, with the `effect` of the code), and the templates of faustwasm
-  0.25.1-exp.8 with the panel of the run view (`webapp/vendor/faust-pwa/`). Serve the folder by HTTP
+  0.25.1-exp.9 with the panel of the run view (`webapp/vendor/faust-pwa/`). Serve the folder by HTTP
   (`python3 -m http.server`) ; in HTTPS it installs and runs offline.
   Export ▸ Download ▸ `<name>-svg.zip` : every diagram.
 - **Apps** (0.21.0) : Export ▸ Install installs the program at
@@ -367,12 +367,12 @@ in `webapp/vendor/codemirror/`.
 ### Faust compiler and libraries
 
 faustcode and faustmodular embed the **same** libfaust and Faust libraries (`stdfaust.lib`...): a module
-edited here must compile and sound the same there. Both use `@orlarey/faustwasm` 0.25.1-exp.8
+edited here must compile and sound the same there. Both use `@orlarey/faustwasm` 0.25.1-exp.9
 (libfaust 2.97.0, an experimental build with `ondemand`, `upsampling`, `downsampling`, `interleaved`, `oneof`, `spectral` and `convolve`),
 copied here from the npm package:
 
 ```sh
-npm pack @orlarey/faustwasm@0.25.1-exp.8 && tar xzf orlarey-faustwasm-0.25.1-exp.8.tgz
+npm pack @orlarey/faustwasm@0.25.1-exp.9 && tar xzf orlarey-faustwasm-0.25.1-exp.9.tgz
 cp package/dist/esm/index.js webapp/faustwasm/index.js
 cp package/dist/esm/index.js webapp/vendor/faustwasm/index.js
 cp package/libfaust-wasm/libfaust-wasm.{js,data,wasm} webapp/libfaust-wasm/

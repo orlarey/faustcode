@@ -8,7 +8,7 @@
 //
 // The DSP is compiled as the run view compiles it (`-ftz 2`, the .lib files
 // of faustcode through -I, mono or poly at the voices of the view) ; the
-// templates are those of faustwasm 0.25.1-exp.8 (vendor/faust-pwa/), with the panel
+// templates are those of faustwasm 0.25.1-exp.9 (vendor/faust-pwa/), with the panel
 // of the run view (vendor/faust-modular-ui/) in the place of faust-ui, filled
 // as copyWebPWAAssets fills them ; faustwasm/index.js is the one of the page
 // (identical to the one of the package).
